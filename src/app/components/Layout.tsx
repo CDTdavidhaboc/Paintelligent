@@ -1,10 +1,18 @@
 // src/components/Layout.tsx
 
-import { Outlet, NavLink } from "react-router-dom";
+import { Outlet, NavLink, useLocation } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { useWeather } from "../context/WeatherContext";
 import { useState, useEffect, useCallback } from "react";
-import { getUserData } from "../lib/supabase";
+import {
+  getUserData,
+  getUserDisplayName,
+  getPaintAnalyzerData,
+  getPaintAnalysisHistory,
+  getSalesForecastData,
+} from "../lib/supabase";
+import PaintComponentAnalyzer from "../pages/PaintComponentAnalyzer";
+import SeasonalForecasting from "../pages/SeasonalForecasting";
 import { 
   Menu, 
   X,
@@ -26,15 +34,113 @@ import logo from "@/assets/logo.png";
 
 export default function Layout() {
   const { userEmail } = useAuth();
+  const location = useLocation();
   const { weather, isLoading: weatherLoading, error: weatherError } = useWeather();
   const [userName, setUserName] = useState<string>("Loading...");
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showWeatherTooltip, setShowWeatherTooltip] = useState(false);
+  const [mountedTabs, setMountedTabs] = useState<{ paint: boolean; sales: boolean }>({
+    paint: location.pathname === "/paint-analyzer",
+    sales: location.pathname === "/sales-forecasting",
+  });
   const [season, setSeason] = useState<{ name: string; icon: JSX.Element; description: string }>({
     name: "Dry Season",
     icon: <Sun className="size-3 text-yellow-300" />,
     description: "Sunny weather"
   });
+
+  useEffect(() => {
+    if (location.pathname === "/paint-analyzer") {
+      setMountedTabs((prev) => (prev.paint ? prev : { ...prev, paint: true }));
+    } else if (location.pathname === "/sales-forecasting") {
+      setMountedTabs((prev) => (prev.sales ? prev : { ...prev, sales: true }));
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    }
+  }, [location.pathname]);
+
+  // Background prefetch so switching tabs or first-opening the second tab is instant
+  useEffect(() => {
+    if (!userEmail) return;
+    const normalized = userEmail.toLowerCase().trim();
+    const timer = window.setTimeout(() => {
+      const profileKey = `user_${userEmail}_profileData`;
+      if (location.pathname !== "/user-profile" && !localStorage.getItem(profileKey)) {
+        void getUserData(normalized)
+          .then((row: any) => {
+            if (!row) return;
+            const profileSnapshot = {
+              name: row.full_name || "New User",
+              phone: row.phone || "",
+              role: row.role || "User",
+              location: row.location || "",
+              address: row.address || "",
+              email: userEmail,
+              joinDate: row.join_date || "",
+              employeeId: row.employee_id || "",
+              permissions: row.permissions || ["Seasonal Forecast", "Paint Analyzer"],
+              contacts: row.contacts || [],
+            };
+            try {
+              localStorage.setItem(profileKey, JSON.stringify(profileSnapshot));
+              if (row.profile_picture) {
+                localStorage.setItem(`user_${userEmail}_profilePicture`, row.profile_picture);
+              }
+            } catch {
+              // Ignore storage quota errors
+            }
+          })
+          .catch(() => {});
+      }
+      if (location.pathname !== "/sales-forecasting") {
+        void getSalesForecastData(normalized)
+          .then((salesSnapshot) => {
+            if (salesSnapshot) {
+              try {
+                localStorage.setItem(
+                  `sales_forecast_snapshot_${normalized}`,
+                  JSON.stringify(salesSnapshot)
+                );
+              } catch {
+                // Ignore storage quota errors
+              }
+            }
+          })
+          .catch(() => {});
+      }
+      if (location.pathname !== "/paint-analyzer") {
+        void getPaintAnalyzerData(normalized)
+          .then((paintSnapshot) => {
+            if (paintSnapshot) {
+              try {
+                localStorage.setItem(
+                  `paint_analyzer_snapshot_${normalized}`,
+                  JSON.stringify(paintSnapshot)
+                );
+              } catch {
+                // Ignore storage quota errors
+              }
+            }
+          })
+          .catch(() => {});
+        void getPaintAnalysisHistory(normalized)
+          .then((historyRes) => {
+            if (historyRes.success && Array.isArray(historyRes.data)) {
+              try {
+                localStorage.setItem(
+                  `paint_history_snapshot_${normalized}`,
+                  JSON.stringify(historyRes.data)
+                );
+              } catch {
+                // Ignore storage quota errors
+              }
+            }
+          })
+          .catch(() => {});
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [userEmail, location.pathname]);
 
   // ============================================================
   // USER NAME FUNCTIONS
@@ -80,15 +186,12 @@ export default function Layout() {
     }
 
     try {
-      const userData = await getUserData(userEmail);
-      if (userData) {
-        const name = userData.full_name || userData.name;
-        if (name) {
-          console.log("✅ Loaded name from Supabase:", name);
-          setUserName(name);
-          localStorage.setItem(userNameKey, name);
-          return;
-        }
+      const name = await getUserDisplayName(userEmail);
+      if (name) {
+        console.log("✅ Loaded name from Supabase:", name);
+        setUserName(name);
+        localStorage.setItem(userNameKey, name);
+        return;
       }
     } catch (error) {
       console.error("Error loading from Supabase:", error);
@@ -486,7 +589,34 @@ export default function Layout() {
       </nav>
 
       <main>
-        <Outlet />
+        <style>{`
+          @keyframes tabFadeIn {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+          }
+          .tab-transition {
+            animation: tabFadeIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+            will-change: opacity, transform;
+          }
+          @media (prefers-reduced-motion: reduce) {
+            .tab-transition { animation: none; }
+          }
+        `}</style>
+        {mountedTabs.paint && (
+          <div className={location.pathname === "/paint-analyzer" ? "block tab-transition" : "hidden"}>
+            <PaintComponentAnalyzer />
+          </div>
+        )}
+        {mountedTabs.sales && (
+          <div className={location.pathname === "/sales-forecasting" ? "block tab-transition" : "hidden"}>
+            <SeasonalForecasting />
+          </div>
+        )}
+        {location.pathname !== "/paint-analyzer" && location.pathname !== "/sales-forecasting" && (
+          <div key={location.pathname} className="tab-transition">
+            <Outlet />
+          </div>
+        )}
       </main>
     </div>
   );

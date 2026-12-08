@@ -492,7 +492,44 @@ const filterInventoryForFormulation = (
     if (!unique.has(key)) unique.set(key, item);
   });
 
-  return Array.from(unique.values()).slice(0, 80);
+  return Array.from(unique.values()).slice(0, 40);
+};
+
+const resizeImageForVision = async (imageBase64: string): Promise<string> => {
+  if (
+    !imageBase64.startsWith("data:image/") ||
+    imageBase64.length <= 60000 ||
+    typeof document === "undefined" ||
+    typeof Image === "undefined"
+  ) {
+    return imageBase64;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 512;
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round((img.width || maxDim) * scale));
+        const height = Math.max(1, Math.round((img.height || maxDim) * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(imageBase64);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      } catch {
+        resolve(imageBase64);
+      }
+    };
+    img.onerror = () => resolve(imageBase64);
+    img.src = imageBase64;
+  });
 };
 
 const findInventoryMatch = (component: any, inventory: any[]) => {
@@ -713,7 +750,7 @@ export default function PaintComponentAnalyzer() {
   const csvInputRef = useRef<HTMLInputElement | null>(null);
   const [lastFetched, setLastFetched] = useState<Date | null>(null);
   const [showAnalysisComplete, setShowAnalysisComplete] = useState(false);
-  const [isVisible, setIsVisible] = useState(false);
+  const [isVisible, setIsVisible] = useState(true);
 
   const [uploadedData, setUploadedData] = useState<any[] | null>(null);
   const [uploadedDataName, setUploadedDataName] = useState("");
@@ -755,6 +792,8 @@ export default function PaintComponentAnalyzer() {
 
   // Track the last saved analysis to prevent duplicate saves
   const lastSavedAnalysisRef = useRef<string | null>(null);
+  const skipNextAutoSaveRef = useRef<boolean>(false);
+  const hasHydratedCloudRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (
@@ -783,73 +822,106 @@ export default function PaintComponentAnalyzer() {
     showHistoryMatchDialog,
   ]);
 
-  // Load user data from Supabase
+  // Load user data from Supabase (with instant sessionStorage cache restore)
   useEffect(() => {
+    const applyLoadedData = (data: any) => {
+      if (!data) return;
+      if (data.inventory_data || data.color_analysis || data.uploaded_image) {
+        skipNextAutoSaveRef.current = true;
+      }
+      if (data.inventory_data) {
+        setUploadedData(data.inventory_data);
+        setUploadedDataName(data.inventory_data_name || "");
+        setIsDataSaved(true);
+      }
+
+      const savedBatch = data.batch_size || 0.1;
+      if (data.batch_size) {
+        setBatchSizeLiters(savedBatch);
+      }
+
+      const rawAnalysis = data.color_analysis as ColorAnalysis | null;
+      if (rawAnalysis) {
+        const { calibratedComponents, calibratedTotalPrice } =
+          calibrateAnalysisPricing(
+            rawAnalysis.paintComponents || [],
+            savedBatch,
+          );
+        setColorAnalysis({
+          ...rawAnalysis,
+          paintComponents: calibratedComponents,
+          totalPrice: calibratedTotalPrice,
+        });
+      }
+
+      const isCyanSaved =
+        String(rawAnalysis?.hex || "").toUpperCase() === "#00F0FF" ||
+        data.uploaded_file_name === "Cyan Sample.png" ||
+        data.uploaded_image === LEGACY_TRANSPARENT_CYAN_BASE64;
+
+      if (isCyanSaved) {
+        setUploadedImage(CYAN_IMAGE_BASE64);
+        setUploadedFileName(data.uploaded_file_name || "Cyan Sample.png");
+        setUploadedFileSize(data.uploaded_file_size || "1 KB");
+      } else if (data.uploaded_image) {
+        setUploadedImage(data.uploaded_image);
+        setUploadedFileName(data.uploaded_file_name || "");
+        setUploadedFileSize(data.uploaded_file_size || "");
+      }
+
+      if (data.last_fetched) {
+        setLastFetched(new Date(data.last_fetched));
+      }
+    };
+
     const loadData = async () => {
       if (!userEmail) {
+        hasHydratedCloudRef.current = true;
         setIsLoading(false);
         return;
+      }
+
+      const snapshotKey = `paint_analyzer_snapshot_${userEmail.toLowerCase().trim()}`;
+      let restoredFromCache = false;
+      try {
+        const cachedRaw =
+          localStorage.getItem(snapshotKey) ||
+          sessionStorage.getItem(snapshotKey);
+        if (cachedRaw) {
+          applyLoadedData(JSON.parse(cachedRaw));
+          restoredFromCache = true;
+          hasHydratedCloudRef.current = true;
+          setSyncStatus("success");
+          setIsLoading(false);
+        }
+      } catch {
+        // Ignore corrupted cache
       }
 
       try {
         const data = await getPaintAnalyzerData(userEmail);
 
         if (data) {
-          if (data.inventory_data) {
-            setUploadedData(data.inventory_data);
-            setUploadedDataName(data.inventory_data_name || "");
-            setIsDataSaved(true);
+          applyLoadedData(data);
+          try {
+            localStorage.setItem(snapshotKey, JSON.stringify(data));
+          } catch {
+            // Ignore storage quota issues
           }
-
-          const savedBatch = data.batch_size || 0.1;
-          if (data.batch_size) {
-            setBatchSizeLiters(savedBatch);
-          }
-
-          const rawAnalysis = data.color_analysis as ColorAnalysis | null;
-          if (rawAnalysis) {
-            const { calibratedComponents, calibratedTotalPrice } =
-              calibrateAnalysisPricing(
-                rawAnalysis.paintComponents || [],
-                savedBatch,
-              );
-            setColorAnalysis({
-              ...rawAnalysis,
-              paintComponents: calibratedComponents,
-              totalPrice: calibratedTotalPrice,
-            });
-          }
-
-          const isCyanSaved =
-            String(rawAnalysis?.hex || "").toUpperCase() === "#00F0FF" ||
-            data.uploaded_file_name === "Cyan Sample.png" ||
-            data.uploaded_image === LEGACY_TRANSPARENT_CYAN_BASE64;
-
-          if (isCyanSaved) {
-            setUploadedImage(CYAN_IMAGE_BASE64);
-            setUploadedFileName(data.uploaded_file_name || "Cyan Sample.png");
-            setUploadedFileSize(data.uploaded_file_size || "1 KB");
-          } else if (data.uploaded_image) {
-            setUploadedImage(data.uploaded_image);
-            setUploadedFileName(data.uploaded_file_name || "");
-            setUploadedFileSize(data.uploaded_file_size || "");
-          }
-
-          if (data.last_fetched) {
-            setLastFetched(new Date(data.last_fetched));
-          }
-
           setSyncStatus("success");
-        } else {
+        } else if (!restoredFromCache) {
           setSyncStatus("idle");
           setSyncMessage("No saved data found");
         }
       } catch (error) {
         console.error("Error loading user data:", error);
-        setSyncStatus("error");
-        setSyncMessage("❌ Failed to load data from cloud");
-        showNotification("❌ Failed to load data from cloud", "error");
+        if (!restoredFromCache) {
+          setSyncStatus("error");
+          setSyncMessage("❌ Failed to load data from cloud");
+          showNotification("❌ Failed to load data from cloud", "error");
+        }
       } finally {
+        hasHydratedCloudRef.current = true;
         setIsLoading(false);
       }
     };
@@ -885,6 +957,23 @@ export default function PaintComponentAnalyzer() {
         });
 
         if (success) {
+          try {
+            localStorage.setItem(
+              `paint_analyzer_snapshot_${userEmail.toLowerCase().trim()}`,
+              JSON.stringify({
+                inventory_data: uploadedData ?? null,
+                inventory_data_name: uploadedDataName || null,
+                color_analysis: colorAnalysis ?? null,
+                uploaded_image: uploadedImage ?? null,
+                uploaded_file_name: uploadedFileName || null,
+                uploaded_file_size: uploadedFileSize || null,
+                batch_size: batchSizeLiters,
+                last_fetched: lastFetched ? lastFetched.toISOString() : null,
+              }),
+            );
+          } catch {
+            // Ignore storage quota issues
+          }
           setSyncStatus("success");
           setSyncMessage("✅ Data synced to cloud");
         } else {
@@ -901,7 +990,12 @@ export default function PaintComponentAnalyzer() {
     };
 
     const timeoutId = setTimeout(() => {
-      if (userEmail && (uploadedData || colorAnalysis || uploadedImage)) {
+      if (!userEmail || !hasHydratedCloudRef.current) return;
+      if (skipNextAutoSaveRef.current) {
+        skipNextAutoSaveRef.current = false;
+        return;
+      }
+      if (uploadedData || colorAnalysis || uploadedImage) {
         saveToCloud();
       }
     }, 2000);
@@ -974,7 +1068,27 @@ export default function PaintComponentAnalyzer() {
       return;
     }
 
-    setIsLoadingHistory(true);
+    const historyCacheKey = `paint_history_snapshot_${userEmail.toLowerCase().trim()}`;
+    let restoredHistory = false;
+    try {
+      const cachedHistoryRaw =
+        localStorage.getItem(historyCacheKey) ||
+        sessionStorage.getItem(historyCacheKey);
+      if (cachedHistoryRaw) {
+        const parsedHistory = JSON.parse(cachedHistoryRaw);
+        if (Array.isArray(parsedHistory)) {
+          setAnalysisHistory(parsedHistory);
+          restoredHistory = true;
+          setIsLoadingHistory(false);
+        }
+      }
+    } catch {
+      // Ignore corrupted history cache
+    }
+
+    if (!restoredHistory) {
+      setIsLoadingHistory(true);
+    }
     setHistoryError(null);
     try {
       const result = await getPaintAnalysisHistory(userEmail);
@@ -1024,14 +1138,24 @@ export default function PaintComponentAnalyzer() {
           };
         });
         setAnalysisHistory(calibratedHistory);
-      } else {
+        try {
+          localStorage.setItem(
+            historyCacheKey,
+            JSON.stringify(calibratedHistory),
+          );
+        } catch {
+          // Ignore quota errors
+        }
+      } else if (!restoredHistory) {
         setHistoryError(result.error || "Failed to load history");
         setAnalysisHistory([]);
       }
     } catch (error) {
       console.error("❌ Error loading history:", error);
-      setHistoryError(String(error));
-      setAnalysisHistory([]);
+      if (!restoredHistory) {
+        setHistoryError(String(error));
+        setAnalysisHistory([]);
+      }
     } finally {
       setIsLoadingHistory(false);
     }
@@ -1572,6 +1696,8 @@ Required JSON format:
 }
 `;
 
+        const visionImageBase64 = await resizeImageForVision(imageBase64);
+
         const visionResult = await ai.models.generateContent({
           model: "gemini-3.5-flash-lite",
           contents: [
@@ -1581,10 +1707,10 @@ Required JSON format:
                 { text: visionPrompt },
                 {
                   inlineData: {
-                    mimeType: imageBase64.startsWith("data:image/jpeg")
+                    mimeType: visionImageBase64.startsWith("data:image/jpeg")
                       ? "image/jpeg"
                       : "image/png",
-                    data: imageBase64.replace(/^data:image\/\w+;base64,/, ""),
+                    data: visionImageBase64.replace(/^data:image\/\w+;base64,/, ""),
                   },
                 },
               ],
@@ -1646,53 +1772,47 @@ Required JSON format:
         return;
       }
 
-      // STEP 2: Check for similar color in history (RGB matching) unless skipped
+      // STEP 2: Check for similar color in history (in-memory first, avoiding duplicate DB fetches)
       if (!options?.skipHistoryCheck) {
-        let existingAnalysis = await findExistingAnalysisByColor(
-          userEmail,
-          vision.colorHex,
-        );
+        const historyPool =
+          analysisHistory.length > 0
+            ? analysisHistory
+            : (await getPaintAnalysisHistory(userEmail)).data || [];
 
-        if (!existingAnalysis.success || !existingAnalysis.data) {
-          const allHistory = await getPaintAnalysisHistory(userEmail);
+        const targetHex = vision.colorHex.toLowerCase();
+        let matchedHistory =
+          historyPool.find(
+            (item: any) => String(item.color_hex || "").toLowerCase() === targetHex,
+          ) || null;
 
-          if (
-            allHistory.success &&
-            allHistory.data &&
-            allHistory.data.length > 0
-          ) {
-            const RGB_TOLERANCE = 25;
-            let bestMatch = null;
-            let bestMatchDiff = Infinity;
+        if (!matchedHistory && historyPool.length > 0) {
+          const RGB_TOLERANCE = 25;
+          let bestMatch = null;
+          let bestMatchDiff = Infinity;
 
-            for (const item of allHistory.data) {
-              if (item.rgb) {
-                const rDiff = Math.abs(item.rgb.r - vision.rgb.r);
-                const gDiff = Math.abs(item.rgb.g - vision.rgb.g);
-                const bDiff = Math.abs(item.rgb.b - vision.rgb.b);
-                const totalDiff = rDiff + gDiff + bDiff;
+          for (const item of historyPool) {
+            if (item.rgb) {
+              const rDiff = Math.abs(item.rgb.r - vision.rgb.r);
+              const gDiff = Math.abs(item.rgb.g - vision.rgb.g);
+              const bDiff = Math.abs(item.rgb.b - vision.rgb.b);
+              const totalDiff = rDiff + gDiff + bDiff;
 
-                if (
-                  rDiff <= RGB_TOLERANCE &&
-                  gDiff <= RGB_TOLERANCE &&
-                  bDiff <= RGB_TOLERANCE
-                ) {
-                  if (totalDiff < bestMatchDiff) {
-                    bestMatchDiff = totalDiff;
-                    bestMatch = item;
-                  }
-                }
+              if (
+                rDiff <= RGB_TOLERANCE &&
+                gDiff <= RGB_TOLERANCE &&
+                bDiff <= RGB_TOLERANCE &&
+                totalDiff < bestMatchDiff
+              ) {
+                bestMatchDiff = totalDiff;
+                bestMatch = item;
               }
             }
-
-            if (bestMatch) {
-              existingAnalysis = { success: true, data: bestMatch };
-            }
           }
+          matchedHistory = bestMatch;
         }
 
-        if (existingAnalysis.success && existingAnalysis.data) {
-          const historyItem = existingAnalysis.data;
+        if (matchedHistory) {
+          const historyItem = matchedHistory;
           const itemBatch = toNumber(historyItem.batch_size, 0.1) || 0.1;
           const { calibratedComponents, calibratedTotalPrice } =
             calibrateAnalysisPricing(
@@ -1726,6 +1846,17 @@ Required JSON format:
       }
 
       const targetMl = batchSizeLiters * 1000;
+      const compactInventory = filteredInventory.map((item) => ({
+        no: item.no,
+        brand: item.brand,
+        product: item.product,
+        category: item.category,
+        standardSize: item.standardSize,
+        volumeL: item.volumeL,
+        weightKg: item.weightKg,
+        estPricePHP: item.estPricePHP,
+        stockLevel: item.stockLevel,
+      }));
 
       const formulationPrompt = `
 You are Paintelligent Formulation Agent, an expert residential paint mixture recommender.
@@ -1734,7 +1865,7 @@ Target color data:
 ${JSON.stringify(vision)}
 
 Use ONLY this filtered inventory JSON (residential products only):
-${JSON.stringify(filteredInventory)}
+${JSON.stringify(compactInventory)}
 
 Target batch size: ${batchSizeLiters} liters (${targetMl} ml)
 
@@ -2145,8 +2276,8 @@ Required JSON format:
       <div
         className={`
           paint-analyzer-page min-h-screen space-y-5 bg-[#f3f7f4] px-4 py-5 sm:px-6 lg:px-8 lg:py-7 
-          transition-all duration-700 ease-out
-          ${isVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-5"}
+          transition-opacity duration-150 ease-out
+          ${isVisible ? "opacity-100" : "opacity-0"}
         `}
       >
         <style>{`

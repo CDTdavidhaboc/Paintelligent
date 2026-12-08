@@ -22,6 +22,50 @@ export const supabaseAdmin = supabaseServiceRoleKey
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
+const slimmedUserIds = new Set<string>();
+
+const slimAuthMetadataIfNeeded = async (session: any) => {
+  const tokenLen = session?.access_token?.length || 0;
+  const user = session?.user;
+  if (tokenLen <= 8000 || !user?.id || !supabaseAdmin || slimmedUserIds.has(user.id)) {
+    return;
+  }
+  slimmedUserIds.add(user.id);
+  try {
+    const meta = user.user_metadata || {};
+    await supabaseAdmin.auth.admin.updateUserById(user.id, {
+      user_metadata: {
+        full_name: meta.full_name || user.email,
+        role: meta.role || 'Owner',
+        email_verified: meta.email_verified ?? true,
+      },
+    });
+    await supabase.auth.refreshSession();
+  } catch {
+    // Best-effort JWT size cleanup
+  }
+};
+
+const getPreferredDbClient = async (normalizedEmail?: string) => {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const session = sessionData?.session;
+  const tokenLen = session?.access_token?.length || 0;
+
+  if (tokenLen > 8000 && supabaseAdmin) {
+    void slimAuthMetadataIfNeeded(session);
+    return { primary: supabaseAdmin, fallback: null as typeof supabaseAdmin };
+  }
+
+  const sessionEmail = session?.user?.email?.toLowerCase().trim();
+  const hasMatchingSession = normalizedEmail ? sessionEmail === normalizedEmail : Boolean(session);
+
+  if (hasMatchingSession || !supabaseAdmin) {
+    return { primary: supabase, fallback: supabaseAdmin };
+  }
+
+  return { primary: supabaseAdmin, fallback: null as typeof supabaseAdmin };
+};
+
 // ============================================================
 // CHECK USER FUNCTIONS
 // ============================================================
@@ -58,30 +102,23 @@ export const checkAuthUserExists = async (email: string) => {
 };
 
 export const checkUserExistsInData = async (email: string) => {
-  console.log('🔍 Checking if user exists in user_data:', email);
-  
   try {
-    const { data, error } = await supabase
+    const normalizedEmail = email.toLowerCase().trim();
+    const client = supabaseAdmin || supabase;
+    const { data, error } = await client
       .from('user_data')
-      .select('id, email, auth_user_id, full_name, is_verified')
-      .eq('email', email.toLowerCase().trim())
+      .select('email')
+      .eq('email', normalizedEmail)
       .maybeSingle();
 
     if (error) {
-      console.error('❌ Error checking user_data:', error);
       return { success: false, error: error.message, exists: false };
     }
 
-    if (data) {
-      console.log('✅ User found in user_data:', data.id);
-      return { success: true, user: data, exists: true };
-    } else {
-      console.log('❌ User NOT found in user_data');
-      return { success: true, exists: false };
-    }
-  } catch (error: any) {
+    return { success: true, exists: !!data, user: data || undefined };
+  } catch (error) {
     console.error('❌ Error checking user_data:', error);
-    return { success: false, error: error.message, exists: false };
+    return { success: false, error: String(error), exists: false };
   }
 };
 
@@ -312,18 +349,20 @@ export const verifyRegistrationCode = async (email: string, code: string) => {
 
     console.log('📝 Creating user_data record...');
     
+    const nowIso = new Date().toISOString();
     const payload = {
       email: normalizedEmail,
       auth_user_id: authData.user.id,
       full_name: pendingData.full_name,
       email_verified: true,
       is_verified: true,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      created_at: nowIso,
+      updated_at: nowIso,
       role: 'User',
       permissions: ['Seasonal Forecast', 'Paint Analyzer'],
       contacts: [],
-      batch_size: 0.1,
+      login_count: 0,
+      login_history: [],
     };
 
     let newData = null;
@@ -332,7 +371,7 @@ export const verifyRegistrationCode = async (email: string, code: string) => {
       try {
         const { data, error } = await supabaseAdmin
           .from('user_data')
-          .insert(payload)
+          .upsert(payload, { onConflict: 'email' })
           .select();
 
         if (!error && data) {
@@ -348,7 +387,7 @@ export const verifyRegistrationCode = async (email: string, code: string) => {
       try {
         const { data, error } = await supabase
           .from('user_data')
-          .insert(payload)
+          .upsert(payload, { onConflict: 'email' })
           .select();
 
         if (!error && data) {
@@ -359,6 +398,19 @@ export const verifyRegistrationCode = async (email: string, code: string) => {
         console.error('❌ Regular client exception:', err);
       }
     }
+
+    const dbClient = supabaseAdmin || supabase;
+    await dbClient.from('paint_table').upsert({
+      email: normalizedEmail,
+      batch_size: 0.1,
+      analysis_history: [],
+      updated_at: nowIso,
+    }, { onConflict: 'email' });
+
+    await dbClient.from('sales_table').upsert({
+      email: normalizedEmail,
+      updated_at: nowIso,
+    }, { onConflict: 'email' });
 
     if (!newData) {
       console.warn('⚠️ Could not create user_data, but Auth user was created');
@@ -479,23 +531,6 @@ export const loginUser = async (email: string, password: string) => {
       return { success: false, error: 'Password must be at least 6 characters.' };
     }
 
-    console.log('🔍 Checking if email exists in Auth...');
-    const authCheck = await checkAuthUserExists(normalizedEmail);
-    
-    if (!authCheck.success) {
-      return { 
-        success: false, 
-        error: 'Authentication system error. Please try again.' 
-      };
-    }
-
-    if (!authCheck.exists) {
-      return { 
-        success: false, 
-        error: 'No account found with this email address. Please check your email or register.' 
-      };
-    }
-
     console.log('📡 Attempting login with Auth...');
     let authData = null;
     let authError = null;
@@ -543,7 +578,10 @@ export const loginUser = async (email: string, password: string) => {
       let errorMessage = '';
       
       if (authError?.message?.includes('Invalid login credentials')) {
-        errorMessage = 'Incorrect password. Please try again.';
+        const authCheck = await checkAuthUserExists(normalizedEmail);
+        errorMessage = authCheck.exists
+          ? 'Incorrect password. Please try again.'
+          : 'No account found with this email address. Please check your email or register.';
       } else if (authError?.message?.includes('Email not confirmed')) {
         errorMessage = 'Please verify your email address before logging in. Check your inbox for the confirmation link.';
       } else if (authError?.message?.includes('rate limit')) {
@@ -562,40 +600,64 @@ export const loginUser = async (email: string, password: string) => {
 
     console.log('✅ Auth login successful:', authData.user.id);
 
-    let { data, error } = await supabase
+    const meta = authData.user.user_metadata || {};
+    const nowIso = new Date().toISOString();
+
+    const { data: existingUserRow } = await supabase
       .from('user_data')
       .select('*')
       .eq('email', normalizedEmail)
       .maybeSingle();
 
-    if (!data) {
-      console.log('ℹ️ Creating user_data for user...');
-      
-      const newUserData = {
-        email: normalizedEmail,
-        auth_user_id: authData.user.id,
-        full_name: authData.user.user_metadata?.full_name || normalizedEmail,
-        email_verified: authData.user.email_confirmed_at !== null,
-        is_verified: true,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-        role: 'User',
-        permissions: ['Seasonal Forecast', 'Paint Analyzer'],
-        contacts: [],
-        batch_size: 0.1,
-      };
+    const existingHistory = Array.isArray(existingUserRow?.login_history)
+      ? existingUserRow.login_history
+      : Array.isArray(meta.login_history)
+        ? meta.login_history
+        : [];
+    const firstLoginAt =
+      existingUserRow?.first_login_at ||
+      meta.first_login_at ||
+      authData.user.created_at ||
+      nowIso;
+    const updatedLoginHistory = [...existingHistory, nowIso];
+    const baseCount =
+      typeof existingUserRow?.login_count === 'number'
+        ? existingUserRow.login_count
+        : typeof meta.login_count === 'number'
+          ? meta.login_count
+          : existingHistory.length;
+    const updatedLoginCount = baseCount + 1;
 
-      const { data: inserted, error: err } = await supabase
-        .from('user_data')
-        .insert(newUserData)
-        .select()
-        .single();
+    const userRowPayload = {
+      email: normalizedEmail,
+      auth_user_id: authData.user.id,
+      full_name: existingUserRow?.full_name || meta.full_name || normalizedEmail,
+      role: existingUserRow?.role || meta.role || 'Owner',
+      permissions: existingUserRow?.permissions || meta.permissions || ['Seasonal Forecast', 'Paint Analyzer'],
+      contacts: existingUserRow?.contacts || meta.contacts || [],
+      phone: existingUserRow?.phone || meta.phone || '',
+      location: existingUserRow?.location || meta.location || '',
+      address: existingUserRow?.address || meta.address || '',
+      join_date: existingUserRow?.join_date || meta.join_date || '',
+      employee_id: existingUserRow?.employee_id || meta.employee_id || '',
+      profile_picture: existingUserRow?.profile_picture ?? meta.profile_picture ?? null,
+      email_verified: authData.user.email_confirmed_at !== null,
+      is_verified: true,
+      created_at: existingUserRow?.created_at || meta.created_at || authData.user.created_at || nowIso,
+      updated_at: nowIso,
+      first_login_at: firstLoginAt,
+      last_login_at: nowIso,
+      login_count: updatedLoginCount,
+      login_history: updatedLoginHistory,
+    };
 
-      if (!err && inserted) {
-        data = inserted;
-        console.log('✅ user_data created');
-      }
-    }
+    const { data: savedUserRow } = await supabase
+      .from('user_data')
+      .upsert(userRowPayload, { onConflict: 'email' })
+      .select('*')
+      .maybeSingle();
+
+    const data = savedUserRow || userRowPayload;
 
     console.log('✅ User logged in successfully!');
     
@@ -794,48 +856,102 @@ export const sendPasswordResetEmailWithPIN = async (email: string, pin: string) 
 };
 
 // ============================================================
-// USER DATA FUNCTIONS
+// USER DATA FUNCTIONS (Stored in public.user_data)
 // ============================================================
 
 export const getUserData = async (email: string) => {
   try {
+    const normalizedEmail = email.toLowerCase().trim();
     const { data, error } = await supabase
       .from('user_data')
       .select('*')
-      .eq('email', email.toLowerCase().trim())
+      .eq('email', normalizedEmail)
       .maybeSingle();
 
     if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
+      console.error('❌ Error getting user_data:', error);
+      return null;
     }
 
-    return data;
+    if (data) {
+      return {
+        ...data,
+        login_count: data.login_count ?? 0,
+        login_history: Array.isArray(data.login_history) ? data.login_history : [],
+      };
+    }
+
+    return null;
   } catch (error: any) {
     console.error('❌ Error getting user data:', error);
     return null;
   }
 };
 
+export const getUserDisplayName = async (email: string): Promise<string | null> => {
+  try {
+    const normalizedEmail = email.toLowerCase().trim();
+    const { data, error } = await supabase
+      .from('user_data')
+      .select('full_name')
+      .eq('email', normalizedEmail)
+      .maybeSingle();
+
+    if (!error && data?.full_name) {
+      return data.full_name;
+    }
+
+    if (supabaseAdmin) {
+      const { data: adminData } = await supabaseAdmin
+        .from('user_data')
+        .select('full_name')
+        .eq('email', normalizedEmail)
+        .maybeSingle();
+
+      if (adminData?.full_name) {
+        return adminData.full_name;
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+};
+
 export const saveUserData = async (email: string, data: any) => {
   try {
-    const { password, ...cleanData } = data;
-    
+    const normalizedEmail = email.toLowerCase().trim();
+    const {
+      password,
+      inventory_data,
+      inventory_data_name,
+      color_analysis,
+      uploaded_image,
+      uploaded_file_name,
+      uploaded_file_size,
+      batch_size,
+      sales_data,
+      sales_data_name,
+      forecast,
+      best_selling_products,
+      slow_moving_products,
+      stock_recommendations,
+      marketing_strategies,
+      ...cleanData
+    } = data || {};
+
     const payload = {
+      email: normalizedEmail,
       ...cleanData,
       updated_at: new Date().toISOString(),
     };
 
     const { error } = await supabase
       .from('user_data')
-      .update(payload)
-      .eq('email', email.toLowerCase().trim());
+      .upsert(payload, { onConflict: 'email' });
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
+    if (error) throw error;
     return true;
   } catch (error: any) {
     console.error('❌ Error saving user data:', error);
@@ -844,236 +960,70 @@ export const saveUserData = async (email: string, data: any) => {
 };
 
 export const confirmUserEmail = async (email: string) => {
-  console.log('📧 Auto-confirming email for:', email);
-  
   try {
     const normalizedEmail = email.toLowerCase().trim();
-    
-    if (!supabaseAdmin) {
-      console.warn('⚠️ Admin client not available');
-      return { success: false, error: 'Admin client not available' };
-    }
-
+    if (!supabaseAdmin) return { success: false, error: 'Admin client not available' };
     const { data: userList, error: listError } = await supabaseAdmin.auth.admin.listUsers();
-    
-    if (listError) {
-      console.error('❌ Error listing users:', listError);
-      return { success: false, error: listError.message };
-    }
-
+    if (listError) return { success: false, error: listError.message };
     const user = userList?.users?.find((u: any) => u.email === normalizedEmail);
-    
-    if (!user) {
-      return { success: false, error: 'User not found' };
-    }
+    if (!user) return { success: false, error: 'User not found' };
 
-    const { error: updateError } = await supabaseAdmin.auth.admin.updateUserById(
-      user.id,
-      { email_confirm: true }
-    );
+    const { error: updateError } = await supabaseAdmin.auth.admin.updateUserById(user.id, { email_confirm: true });
+    if (updateError) return { success: false, error: updateError.message };
 
-    if (updateError) {
-      console.error('❌ Error confirming email:', updateError);
-      return { success: false, error: updateError.message };
-    }
-
-    await supabase
+    await supabaseAdmin
       .from('user_data')
-      .update({
-        is_verified: true,
-        verification_code: null,
-        verification_code_expires_at: null,
-        updated_at: new Date().toISOString()
-      })
+      .update({ email_verified: true, is_verified: true, updated_at: new Date().toISOString() })
       .eq('email', normalizedEmail);
 
-    console.log('✅ Email confirmed for:', normalizedEmail);
     return { success: true, message: 'Email confirmed successfully!' };
   } catch (error: any) {
-    console.error('❌ Error confirming email:', error);
     return { success: false, error: error.message };
   }
 };
 
 export const forceSyncUser = async (email: string) => {
-  console.log('🔧 Force syncing user:', email);
-  
+  const res = await checkAuthUserExists(email);
+  if (!res.exists) return { success: false, error: 'User not found in Auth' };
+  const normalizedEmail = email.toLowerCase().trim();
+  const existing = await getUserData(normalizedEmail);
+  if (!existing && res.user) {
+    await saveUserData(normalizedEmail, {
+      auth_user_id: res.user.id,
+      full_name: res.user.user_metadata?.full_name || normalizedEmail,
+      email_verified: res.user.email_confirmed_at !== null,
+      is_verified: true,
+      created_at: res.user.created_at || new Date().toISOString(),
+    });
+  }
+  return { success: true, message: 'User is in sync with Supabase Auth and user_data' };
+};
+
+export const deleteUserPermanently = async (email: string) => {
   try {
-    const normalizedEmail = email.toLowerCase().trim();
-    
-    if (!normalizedEmail) {
-      return { success: false, error: 'Email is required.' };
-    }
-    
     if (!supabaseAdmin) {
       return { success: false, error: 'Admin client not available' };
     }
 
-    const { data: userList } = await supabaseAdmin.auth.admin.listUsers();
-    const authUser = userList?.users?.find((u: any) => u.email === normalizedEmail);
-    
-    const { data: userData } = await supabase
-      .from('user_data')
-      .select('*')
-      .eq('email', normalizedEmail)
-      .maybeSingle();
-
-    if (authUser && !userData) {
-      console.log('📝 Creating user_data for existing Auth user...');
-      
-      const newUserData = {
-        email: normalizedEmail,
-        auth_user_id: authUser.id,
-        full_name: authUser.user_metadata?.full_name || normalizedEmail,
-        role: 'User',
-        permissions: ['Seasonal Forecast', 'Paint Analyzer'],
-        contacts: [],
-        batch_size: 0.1,
-        is_verified: true,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      const { error: insertError } = await supabaseAdmin
-        .from('user_data')
-        .insert(newUserData);
-
-      if (insertError) {
-        console.error('❌ Failed to create user_data:', insertError);
-        return { success: false, error: insertError.message };
-      }
-      
-      console.log('✅ user_data created successfully');
-      return { success: true, message: 'User synced - user_data created' };
-    }
-
-    if (!authUser && userData) {
-      console.log('🗑️ Orphaned user_data found - deleting...');
-      
-      const { error: deleteError } = await supabaseAdmin
-        .from('user_data')
-        .delete()
-        .eq('email', normalizedEmail);
-
-      if (deleteError) {
-        console.error('❌ Failed to delete orphaned user_data:', deleteError);
-        return { success: false, error: deleteError.message };
-      }
-      
-      console.log('✅ Orphaned user_data deleted');
-      return { success: true, message: 'Orphaned user_data deleted' };
-    }
-
-    if (authUser && userData) {
-      if (userData.auth_user_id !== authUser.id) {
-        console.log('🔄 Updating auth_user_id...');
-        
-        const { error: updateError } = await supabaseAdmin
-          .from('user_data')
-          .update({ auth_user_id: authUser.id })
-          .eq('email', normalizedEmail);
-
-        if (updateError) {
-          console.error('❌ Failed to update auth_user_id:', updateError);
-          return { success: false, error: updateError.message };
-        }
-        
-        console.log('✅ auth_user_id updated');
-        return { success: true, message: 'User sync completed' };
-      }
-      
-      console.log('✅ User is already in sync');
-      return { success: true, message: 'User is already in sync' };
-    }
-
-    console.log('❌ User not found in either system');
-    return { success: false, error: 'User not found in either system' };
-  } catch (error: any) {
-    console.error('❌ Error syncing user:', error);
-    return { success: false, error: error.message };
-  }
-};
-
-export const deleteUserPermanently = async (email: string) => {
-  console.log('🗑️ PERMANENTLY deleting user:', email);
-  
-  if (!supabaseAdmin) {
-    console.error('❌ Admin client not available');
-    return { success: false, error: 'Admin client not available' };
-  }
-
-  try {
     const normalizedEmail = email.toLowerCase().trim();
-    
-    console.log('🔍 Finding Auth user...');
-    const { data: userList, error: listError } = await supabaseAdmin.auth.admin.listUsers();
-    
-    if (listError) {
-      console.error('❌ Error listing users:', listError);
-      return { success: false, error: listError.message };
-    }
-
+    const { data: userList } = await supabaseAdmin.auth.admin.listUsers();
     const user = userList?.users?.find((u: any) => u.email === normalizedEmail);
-    
+
     if (user) {
-      console.log('🗑️ Deleting Auth user:', user.id);
       const { error: authError } = await supabaseAdmin.auth.admin.deleteUser(user.id);
-      
       if (authError) {
-        console.error('❌ Error deleting Auth user:', authError);
         return { success: false, error: authError.message };
       }
-      console.log('✅ Auth user deleted');
     }
 
-    console.log('📝 Deleting from user_data...');
-    const { error: dataError } = await supabaseAdmin
-      .from('user_data')
-      .delete()
-      .eq('email', normalizedEmail);
-    
-    if (dataError && dataError.code !== 'PGRST116') {
-      console.error('❌ Error deleting user_data:', dataError);
-    } else {
-      console.log('✅ user_data deleted');
-    }
+    await supabaseAdmin.from('paint_table').delete().eq('email', normalizedEmail);
+    await supabaseAdmin.from('sales_table').delete().eq('email', normalizedEmail);
+    await supabase.from('password_reset_tokens').delete().eq('email', normalizedEmail);
+    await supabaseAdmin.from('user_data').delete().eq('email', normalizedEmail);
 
-    // ✅ NEW: Delete paint analysis history
-    console.log('🎨 Deleting paint analysis history...');
-    const { error: historyError } = await supabaseAdmin
-      .from('paint_analysis_history')
-      .delete()
-      .eq('email', normalizedEmail);
-    
-    if (historyError && historyError.code !== 'PGRST116') {
-      console.error('❌ Error deleting paint analysis history:', historyError);
-    } else {
-      console.log('✅ paint_analysis_history deleted');
-    }
-
-    // ✅ NEW: Delete pending registrations (cleanup)
-    console.log('📝 Deleting pending registrations...');
-    const { error: pendingError } = await supabaseAdmin
-      .from('pending_registrations')
-      .delete()
-      .eq('email', normalizedEmail);
-    
-    if (pendingError && pendingError.code !== 'PGRST116') {
-      console.error('❌ Error deleting pending registrations:', pendingError);
-    } else {
-      console.log('✅ pending_registrations deleted');
-    }
-
-    // ✅ Delete password reset tokens
-    await supabase
-      .from('password_reset_tokens')
-      .delete()
-      .eq('email', normalizedEmail);
-
-    console.log('✅ User PERMANENTLY deleted from all systems');
-    return { 
-      success: true, 
-      message: 'User permanently deleted from Auth, user_data, paint_analysis_history, pending_registrations, and password_reset_tokens' 
+    return {
+      success: true,
+      message: 'User permanently deleted from Auth, user_data, paint_table, sales_table, and password_reset_tokens',
     };
   } catch (error: any) {
     console.error('❌ Error permanently deleting user:', error);
@@ -1082,8 +1032,77 @@ export const deleteUserPermanently = async (email: string) => {
 };
 
 // ============================================================
-// PAINT ANALYZER FUNCTIONS
+// PAINT ANALYZER FUNCTIONS (D1: paint_table)
 // ============================================================
+
+const MAX_STORED_IMAGE_CHARS = 50000;
+const MAX_ACTIVE_IMAGE_CHARS = 150000;
+
+const compressThumbnailDataUrl = async (
+  imageUrl?: string | null,
+  maxChars: number = MAX_STORED_IMAGE_CHARS,
+  maxDim: number = 256
+): Promise<string | null> => {
+  if (!imageUrl || typeof imageUrl !== 'string') return null;
+  if (
+    imageUrl.length <= maxChars ||
+    !imageUrl.startsWith('data:image/') ||
+    typeof document === 'undefined' ||
+    typeof Image === 'undefined'
+  ) {
+    return imageUrl;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round((img.width || maxDim) * scale));
+        const height = Math.max(1, Math.round((img.height || maxDim) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.72);
+        resolve(compressed.length <= maxChars ? compressed : null);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = imageUrl;
+  });
+};
+
+const upsertPaintTableWithFallback = async (payload: Record<string, any>) => {
+  const { primary, fallback } = await getPreferredDbClient(payload.email);
+  const clients = fallback ? [primary, fallback] : [primary];
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt < clients.length; attempt++) {
+    try {
+      const { error } = await clients[attempt]
+        .from('paint_table')
+        .upsert(payload, { onConflict: 'email' });
+
+      if (!error) return;
+      lastError = error;
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt < clients.length - 1) {
+      await wait(500);
+    }
+  }
+
+  throw lastError || new Error('Failed to upsert paint_table');
+};
 
 export const savePaintAnalyzerData = async (email: string, data: {
   inventory_data?: any[];
@@ -1095,16 +1114,22 @@ export const savePaintAnalyzerData = async (email: string, data: {
   batch_size?: number;
   last_fetched?: string | null;
 }) => {
-  console.log('🎨 Saving Paint Analyzer data for user:', email);
-  
+  console.log('🎨 Saving Paint Analyzer data to paint_table for user:', email);
+
   try {
     const normalizedEmail = email.toLowerCase().trim();
-    
+    const compactUploadedImage = await compressThumbnailDataUrl(
+      data.uploaded_image,
+      MAX_ACTIVE_IMAGE_CHARS,
+      640
+    );
+
     const payload = {
+      email: normalizedEmail,
       inventory_data: data.inventory_data || null,
       inventory_data_name: data.inventory_data_name || null,
       color_analysis: data.color_analysis || null,
-      uploaded_image: data.uploaded_image || null,
+      uploaded_image: compactUploadedImage,
       uploaded_file_name: data.uploaded_file_name || null,
       uploaded_file_size: data.uploaded_file_size || null,
       batch_size: data.batch_size || 0.1,
@@ -1112,15 +1137,7 @@ export const savePaintAnalyzerData = async (email: string, data: {
       updated_at: new Date().toISOString(),
     };
 
-    const { error } = await supabase
-      .from('user_data')
-      .update(payload)
-      .eq('email', normalizedEmail);
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
+    await upsertPaintTableWithFallback(payload);
 
     console.log('✅ Paint Analyzer data saved successfully!');
     return true;
@@ -1131,21 +1148,40 @@ export const savePaintAnalyzerData = async (email: string, data: {
 };
 
 export const getPaintAnalyzerData = async (email: string) => {
-  console.log('🎨 Fetching Paint Analyzer data for user:', email);
+  console.log('🎨 Fetching Paint Analyzer data from paint_table for user:', email);
 
   try {
-    const { data, error } = await supabase
-      .from('user_data')
-      .select('inventory_data, inventory_data_name, color_analysis, uploaded_image, uploaded_file_name, uploaded_file_size, batch_size, last_fetched')
-      .eq('email', email.toLowerCase().trim())
-      .maybeSingle();
+    const normalizedEmail = email.toLowerCase().trim();
+    const columns =
+      'inventory_data, inventory_data_name, color_analysis, uploaded_image, uploaded_file_name, uploaded_file_size, batch_size, last_fetched';
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
+    const { primary, fallback } = await getPreferredDbClient(normalizedEmail);
+
+    try {
+      const { data, error } = await primary
+        .from('paint_table')
+        .select(columns)
+        .eq('email', normalizedEmail)
+        .maybeSingle();
+
+      if (!error && (data || !fallback)) return data;
+      if (error && !fallback) throw error;
+    } catch (err) {
+      if (!fallback) throw err;
     }
 
-    return data;
+    const { data: fallbackData, error: fallbackError } = await fallback!
+      .from('paint_table')
+      .select(columns)
+      .eq('email', normalizedEmail)
+      .maybeSingle();
+
+    if (fallbackError) {
+      console.error('❌ Supabase Error:', fallbackError);
+      throw fallbackError;
+    }
+
+    return fallbackData;
   } catch (error: any) {
     console.error('❌ Error getting Paint Analyzer data:', error);
     return null;
@@ -1153,29 +1189,29 @@ export const getPaintAnalyzerData = async (email: string) => {
 };
 
 export const clearPaintAnalyzerData = async (email: string) => {
-  console.log('🗑️ Clearing Paint Analyzer data for user:', email);
-  
+  console.log('🗑️ Clearing Paint Analyzer data in paint_table for user:', email);
+
   try {
     const normalizedEmail = email.toLowerCase().trim();
-    
-    const { error } = await supabase
-      .from('user_data')
-      .update({
-        inventory_data: null,
-        inventory_data_name: null,
-        color_analysis: null,
-        uploaded_image: null,
-        uploaded_file_name: null,
-        uploaded_file_size: null,
-        batch_size: 0.1,
-        last_fetched: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('email', normalizedEmail);
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
+    await upsertPaintTableWithFallback({
+      email: normalizedEmail,
+      inventory_data: null,
+      inventory_data_name: null,
+      color_analysis: null,
+      uploaded_image: null,
+      uploaded_file_name: null,
+      uploaded_file_size: null,
+      batch_size: 0.1,
+      last_fetched: null,
+      updated_at: new Date().toISOString(),
+    });
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(`paint_analyzer_snapshot_${normalizedEmail}`);
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(`paint_analyzer_snapshot_${normalizedEmail}`);
     }
 
     console.log('✅ Paint Analyzer data cleared successfully!');
@@ -1187,8 +1223,32 @@ export const clearPaintAnalyzerData = async (email: string) => {
 };
 
 // ============================================================
-// SALES FORECAST FUNCTIONS
+// SALES FORECAST & PRESCRIPTIVE ANALYTICS FUNCTIONS (D2: sales_table)
 // ============================================================
+
+const upsertSalesTableWithFallback = async (payload: Record<string, any>) => {
+  const { primary, fallback } = await getPreferredDbClient(payload.email);
+  const clients = fallback ? [primary, fallback] : [primary];
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt < clients.length; attempt++) {
+    try {
+      const { error } = await clients[attempt]
+        .from('sales_table')
+        .upsert(payload, { onConflict: 'email' });
+
+      if (!error) return;
+      lastError = error;
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt < clients.length - 1) {
+      await wait(500);
+    }
+  }
+
+  throw lastError || new Error('Failed to upsert sales_table');
+};
 
 export const saveSalesForecastData = async (email: string, data: {
   sales_data?: any[];
@@ -1196,30 +1256,27 @@ export const saveSalesForecastData = async (email: string, data: {
   forecast_data?: any;
   last_fetched?: string | null;
 }) => {
-  console.log('📊 Saving Sales Forecast data for user:', email);
-  
+  console.log('📊 Saving Seasonal Sales & Prescriptive Analytics data to sales_table for user:', email);
+
   try {
     const normalizedEmail = email.toLowerCase().trim();
-    
+
     const payload = {
+      email: normalizedEmail,
       sales_data: data.sales_data || null,
       sales_data_name: data.sales_data_name || null,
-      forecast_data: data.forecast_data || null,
+      forecast: data.forecast_data?.forecast ?? null,
+      best_selling_products: data.forecast_data?.bestSellingProducts ?? null,
+      slow_moving_products: data.forecast_data?.slowMovingProducts ?? null,
+      stock_recommendations: data.forecast_data?.stockRecommendations ?? null,
+      marketing_strategies: data.forecast_data?.marketingStrategies ?? null,
       last_fetched: data.last_fetched || null,
       updated_at: new Date().toISOString(),
     };
 
-    const { error } = await supabase
-      .from('user_data')
-      .update(payload)
-      .eq('email', normalizedEmail);
+    await upsertSalesTableWithFallback(payload);
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    console.log('✅ Sales Forecast data saved successfully!');
+    console.log('✅ Sales & Prescriptive Analytics data saved successfully!');
     return true;
   } catch (error: any) {
     console.error('❌ Error saving Sales Forecast data:', error);
@@ -1228,21 +1285,72 @@ export const saveSalesForecastData = async (email: string, data: {
 };
 
 export const getSalesForecastData = async (email: string) => {
-  console.log('📊 Fetching Sales Forecast data for user:', email);
+  console.log('📊 Fetching Seasonal Sales & Prescriptive Analytics data from sales_table for user:', email);
 
   try {
-    const { data, error } = await supabase
-      .from('user_data')
-      .select('sales_data, sales_data_name, forecast_data, last_fetched')
-      .eq('email', email.toLowerCase().trim())
-      .maybeSingle();
+    const normalizedEmail = email.toLowerCase().trim();
+    const columns =
+      'sales_data, sales_data_name, forecast, best_selling_products, slow_moving_products, stock_recommendations, marketing_strategies, last_fetched';
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
+    const { primary, fallback } = await getPreferredDbClient(normalizedEmail);
+
+    let data: any = null;
+    try {
+      const res = await primary
+        .from('sales_table')
+        .select(columns)
+        .eq('email', normalizedEmail)
+        .maybeSingle();
+
+      if (!res.error) {
+        data = res.data;
+      } else if (!fallback) {
+        throw res.error;
+      }
+    } catch (err) {
+      if (!fallback) throw err;
     }
 
-    return data;
+    if (!data && fallback) {
+      const fallbackRes = await fallback
+        .from('sales_table')
+        .select(columns)
+        .eq('email', normalizedEmail)
+        .maybeSingle();
+
+      if (fallbackRes.error) {
+        console.error('❌ Supabase Error (sales_table):', fallbackRes.error);
+        throw fallbackRes.error;
+      }
+      data = fallbackRes.data;
+    }
+
+    if (!data) {
+      return null;
+    }
+
+    const hasForecastOrPrescriptive = Boolean(
+      data.forecast ||
+      data.best_selling_products ||
+      data.slow_moving_products ||
+      data.stock_recommendations ||
+      data.marketing_strategies
+    );
+
+    return {
+      sales_data: data.sales_data ?? null,
+      sales_data_name: data.sales_data_name ?? null,
+      forecast_data: hasForecastOrPrescriptive
+        ? {
+            forecast: data.forecast ?? [],
+            bestSellingProducts: data.best_selling_products ?? [],
+            slowMovingProducts: data.slow_moving_products ?? [],
+            stockRecommendations: data.stock_recommendations ?? [],
+            marketingStrategies: data.marketing_strategies ?? [],
+          }
+        : null,
+      last_fetched: data.last_fetched || null,
+    };
   } catch (error: any) {
     console.error('❌ Error getting Sales Forecast data:', error);
     return null;
@@ -1250,28 +1358,32 @@ export const getSalesForecastData = async (email: string) => {
 };
 
 export const clearSalesForecastData = async (email: string) => {
-  console.log('🗑️ Clearing Sales Forecast data for user:', email);
-  
+  console.log('🗑️ Clearing sales_table data for user:', email);
+
   try {
     const normalizedEmail = email.toLowerCase().trim();
-    
-    const { error } = await supabase
-      .from('user_data')
-      .update({
-        sales_data: null,
-        sales_data_name: null,
-        forecast_data: null,
-        last_fetched: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('email', normalizedEmail);
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
+    await upsertSalesTableWithFallback({
+      email: normalizedEmail,
+      sales_data: null,
+      sales_data_name: null,
+      forecast: null,
+      best_selling_products: null,
+      slow_moving_products: null,
+      stock_recommendations: null,
+      marketing_strategies: null,
+      last_fetched: null,
+      updated_at: new Date().toISOString(),
+    });
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(`sales_forecast_snapshot_${normalizedEmail}`);
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(`sales_forecast_snapshot_${normalizedEmail}`);
     }
 
-    console.log('✅ Sales Forecast data cleared successfully!');
+    console.log('✅ sales_table data cleared successfully!');
     return true;
   } catch (error: any) {
     console.error('❌ Error clearing Sales Forecast data:', error);
@@ -1280,39 +1392,28 @@ export const clearSalesForecastData = async (email: string) => {
 };
 
 // ============================================================
-// USER PROFILE FUNCTIONS
+// USER PROFILE FUNCTIONS (Stored in public.user_data)
 // ============================================================
 
 export const saveUserProfile = async (email: string, profileData: any) => {
-  console.log('📤 Saving user profile for:', email);
-  
+  console.log('📤 Saving user profile to user_data for:', email);
+
   try {
-    const normalizedEmail = email.toLowerCase().trim();
-    
     const payload = {
       full_name: profileData.name || null,
       phone: profileData.phone || null,
-      role: profileData.role || null,
+      role: profileData.role || 'Owner',
       location: profileData.location || null,
       address: profileData.address || null,
       join_date: profileData.joinDate || null,
       employee_id: profileData.employeeId || null,
-      permissions: profileData.permissions || [],
+      permissions: profileData.permissions || ['Seasonal Forecast', 'Paint Analyzer'],
       contacts: profileData.contacts || [],
       profile_picture: profileData.profile_picture || null,
-      updated_at: new Date().toISOString(),
     };
 
-    const { error } = await supabase
-      .from('user_data')
-      .update(payload)
-      .eq('email', normalizedEmail);
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
+    const ok = await saveUserData(email, payload);
+    if (!ok) throw new Error('Failed to save profile to user_data');
     console.log('✅ User profile saved successfully!');
     return true;
   } catch (error: any) {
@@ -1322,35 +1423,22 @@ export const saveUserProfile = async (email: string, profileData: any) => {
 };
 
 export const getUserProfile = async (email: string) => {
-  console.log('📥 Fetching user profile for:', email);
+  console.log('📥 Fetching user profile from user_data for:', email);
 
   try {
-    const { data, error } = await supabase
-      .from('user_data')
-      .select('full_name, phone, role, location, address, join_date, employee_id, permissions, contacts, profile_picture')
-      .eq('email', email.toLowerCase().trim())
-      .maybeSingle();
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    if (!data) {
-      console.log('ℹ️ No profile data found for:', email);
-      return null;
-    }
+    const data = await getUserData(email);
+    if (!data) return null;
 
     return {
-      name: data.full_name || 'New User',
+      name: data.full_name || 'Owner',
       phone: data.phone || '',
-      role: data.role || 'User',
+      role: data.role || 'Owner',
       location: data.location || '',
       address: data.address || '',
-      joinDate: data.join_date || new Date().toLocaleDateString('en-US', { 
-        month: 'long', 
-        day: 'numeric', 
-        year: 'numeric' 
+      joinDate: data.join_date || new Date().toLocaleDateString('en-US', {
+        month: 'long',
+        day: 'numeric',
+        year: 'numeric',
       }),
       employeeId: data.employee_id || `EMP-${Date.now().toString().slice(-6)}`,
       permissions: data.permissions || ['Seasonal Forecast', 'Paint Analyzer'],
@@ -1364,59 +1452,60 @@ export const getUserProfile = async (email: string) => {
 };
 
 export const saveProfilePicture = async (email: string, pictureData: string | null) => {
-  console.log('📸 Saving profile picture for:', email);
-  
-  try {
-    const normalizedEmail = email.toLowerCase().trim();
-    
-    const payload = {
-      profile_picture: pictureData || null,
-      updated_at: new Date().toISOString(),
-    };
-
-    const { error } = await supabase
-      .from('user_data')
-      .update(payload)
-      .eq('email', normalizedEmail);
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    console.log('✅ Profile picture saved successfully!');
-    return true;
-  } catch (error: any) {
-    console.error('❌ Error saving profile picture:', error);
-    return false;
-  }
+  return saveUserData(email, { profile_picture: pictureData || null });
 };
 
 export const getProfilePicture = async (email: string) => {
-  console.log('📥 Fetching profile picture for:', email);
-
-  try {
-    const { data, error } = await supabase
-      .from('user_data')
-      .select('profile_picture')
-      .eq('email', email.toLowerCase().trim())
-      .maybeSingle();
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    return data?.profile_picture || null;
-  } catch (error: any) {
-    console.error('❌ Error getting profile picture:', error);
-    return null;
-  }
+  const data = await getUserData(email);
+  return data?.profile_picture || null;
 };
 
 // ============================================================
-// PAINT ANALYSIS HISTORY FUNCTIONS
+// PAINT ANALYSIS HISTORY FUNCTIONS (Stored inside D1: paint_table.analysis_history)
 // ============================================================
+
+const getPaintHistoryArray = async (normalizedEmail: string): Promise<any[]> => {
+  const { primary, fallback } = await getPreferredDbClient(normalizedEmail);
+
+  try {
+    const { data, error } = await primary
+      .from('paint_table')
+      .select('analysis_history')
+      .eq('email', normalizedEmail)
+      .maybeSingle();
+
+    if (!error && (data || !fallback)) {
+      return Array.isArray(data?.analysis_history) ? data.analysis_history : [];
+    }
+    if (error && !fallback) {
+      throw error;
+    }
+  } catch (err) {
+    if (!fallback) {
+      throw err;
+    }
+  }
+
+  const { data: fallbackData, error: fallbackError } = await fallback!
+    .from('paint_table')
+    .select('analysis_history')
+    .eq('email', normalizedEmail)
+    .maybeSingle();
+
+  if (fallbackError) {
+    throw fallbackError;
+  }
+
+  return Array.isArray(fallbackData?.analysis_history) ? fallbackData.analysis_history : [];
+};
+
+const savePaintHistoryArray = async (normalizedEmail: string, history: any[]) => {
+  await upsertPaintTableWithFallback({
+    email: normalizedEmail,
+    analysis_history: history,
+    updated_at: new Date().toISOString(),
+  });
+};
 
 export const savePaintAnalysisHistory = async (email: string, analysisData: {
   image_url?: string;
@@ -1431,15 +1520,20 @@ export const savePaintAnalysisHistory = async (email: string, analysisData: {
   analysis_date: string;
   custom_name?: string;
 }) => {
-  console.log('📝 Saving paint analysis history for user:', email);
-  console.log('📊 Data to save:', JSON.stringify(analysisData, null, 2));
-  
+  console.log('💾 Saving paint analysis history into paint_table for user:', email);
+
   try {
     const normalizedEmail = email.toLowerCase().trim();
-    
-    const payload = {
+    const nowIso = new Date().toISOString();
+    const newId = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const compactImageUrl = await compressThumbnailDataUrl(analysisData.image_url);
+
+    const entry = {
+      id: newId,
       email: normalizedEmail,
-      image_url: analysisData.image_url || null,
+      image_url: compactImageUrl,
       image_name: analysisData.image_name || null,
       color_hex: analysisData.color_hex,
       dominant_color: analysisData.dominant_color,
@@ -1448,25 +1542,18 @@ export const savePaintAnalysisHistory = async (email: string, analysisData: {
       application_guide: analysisData.application_guide,
       total_price: analysisData.total_price,
       batch_size: analysisData.batch_size,
-      analysis_date: analysisData.analysis_date || new Date().toISOString(),
+      analysis_date: analysisData.analysis_date || nowIso,
       custom_name: analysisData.custom_name || `${analysisData.dominant_color} - ${analysisData.color_hex}`,
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
+      updated_at: nowIso,
     };
 
-    console.log('📤 Final payload:', JSON.stringify(payload, null, 2));
+    const existing = await getPaintHistoryArray(normalizedEmail);
+    const updated = [entry, ...existing];
+    await savePaintHistoryArray(normalizedEmail, updated);
 
-    const { data, error } = await supabase
-      .from('paint_analysis_history')
-      .insert(payload)
-      .select();
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    console.log('✅ Paint analysis history saved successfully!', data);
-    return { success: true, data: data?.[0] || null };
+    console.log('✅ Paint analysis history saved successfully!', entry.id);
+    return { success: true, data: entry };
   } catch (error: any) {
     console.error('❌ Error saving paint analysis history:', error);
     return { success: false, error: error.message };
@@ -1474,22 +1561,37 @@ export const savePaintAnalysisHistory = async (email: string, analysisData: {
 };
 
 export const getPaintAnalysisHistory = async (email: string) => {
-  console.log('📥 Fetching paint analysis history for user:', email);
+  console.log('📥 Fetching paint analysis history from paint_table for user:', email);
 
   try {
-    const { data, error } = await supabase
-      .from('paint_analysis_history')
-      .select('*')
-      .eq('email', email.toLowerCase().trim())
-      .order('analysis_date', { ascending: false });
+    const normalizedEmail = email.toLowerCase().trim();
+    const history = await getPaintHistoryArray(normalizedEmail);
 
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
+    const hasOversizedImages = history.some(
+      (item: any) => typeof item?.image_url === 'string' && item.image_url.length > MAX_STORED_IMAGE_CHARS
+    );
+
+    let normalizedHistory = history;
+    if (hasOversizedImages) {
+      normalizedHistory = await Promise.all(
+        history.map(async (item: any) => {
+          if (typeof item?.image_url === 'string' && item.image_url.length > MAX_STORED_IMAGE_CHARS) {
+            const compact = await compressThumbnailDataUrl(item.image_url);
+            return { ...item, image_url: compact };
+          }
+          return item;
+        })
+      );
+      void savePaintHistoryArray(normalizedEmail, normalizedHistory).catch((err) =>
+        console.warn('Could not persist compacted paint analysis thumbnails:', err)
+      );
     }
 
-    console.log(`✅ Found ${data?.length || 0} history items for user`);
-    return { success: true, data: data || [] };
+    const sorted = [...normalizedHistory].sort((a, b) =>
+      new Date(b.analysis_date || b.created_at || 0).getTime() -
+      new Date(a.analysis_date || a.created_at || 0).getTime()
+    );
+    return { success: true, data: sorted };
   } catch (error: any) {
     console.error('❌ Error getting paint analysis history:', error);
     return { success: false, error: error.message, data: [] };
@@ -1497,22 +1599,11 @@ export const getPaintAnalysisHistory = async (email: string) => {
 };
 
 export const getPaintAnalysisById = async (email: string, historyId: string) => {
-  console.log('📥 Fetching paint analysis by ID:', historyId);
-
   try {
-    const { data, error } = await supabase
-      .from('paint_analysis_history')
-      .select('*')
-      .eq('id', historyId)
-      .eq('email', email.toLowerCase().trim())
-      .maybeSingle();
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    return { success: true, data: data || null };
+    const normalizedEmail = email.toLowerCase().trim();
+    const history = await getPaintHistoryArray(normalizedEmail);
+    const found = history.find((item: any) => item.id === historyId) || null;
+    return { success: true, data: found };
   } catch (error: any) {
     console.error('❌ Error getting paint analysis:', error);
     return { success: false, error: error.message, data: null };
@@ -1520,21 +1611,11 @@ export const getPaintAnalysisById = async (email: string, historyId: string) => 
 };
 
 export const deletePaintAnalysisHistory = async (email: string, historyId: string) => {
-  console.log('🗑️ Deleting paint analysis history:', historyId);
-
   try {
-    const { error } = await supabase
-      .from('paint_analysis_history')
-      .delete()
-      .eq('id', historyId)
-      .eq('email', email.toLowerCase().trim());
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    console.log('✅ Paint analysis history deleted successfully!');
+    const normalizedEmail = email.toLowerCase().trim();
+    const history = await getPaintHistoryArray(normalizedEmail);
+    const filtered = history.filter((item: any) => item.id !== historyId);
+    await savePaintHistoryArray(normalizedEmail, filtered);
     return { success: true };
   } catch (error: any) {
     console.error('❌ Error deleting paint analysis history:', error);
@@ -1543,20 +1624,9 @@ export const deletePaintAnalysisHistory = async (email: string, historyId: strin
 };
 
 export const clearAllPaintAnalysisHistory = async (email: string) => {
-  console.log('🗑️ Clearing all paint analysis history for user:', email);
-
   try {
-    const { error } = await supabase
-      .from('paint_analysis_history')
-      .delete()
-      .eq('email', email.toLowerCase().trim());
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    console.log('✅ All paint analysis history cleared successfully!');
+    const normalizedEmail = email.toLowerCase().trim();
+    await savePaintHistoryArray(normalizedEmail, []);
     return { success: true };
   } catch (error: any) {
     console.error('❌ Error clearing paint analysis history:', error);
@@ -1564,39 +1634,26 @@ export const clearAllPaintAnalysisHistory = async (email: string) => {
   }
 };
 
-// ============================================================
-// UPDATE PAINT ANALYSIS HISTORY
-// ============================================================
-
 export const updatePaintAnalysisHistory = async (email: string, historyId: string, data: {
   custom_name?: string;
   image_url?: string;
   image_name?: string;
 }) => {
-  console.log('📝 Updating paint analysis history:', historyId);
-  console.log('📊 Update data:', data);
-
   try {
-    const payload: any = {
-      updated_at: new Date().toISOString(),
-    };
-
-    if (data.custom_name !== undefined) payload.custom_name = data.custom_name;
-    if (data.image_url !== undefined) payload.image_url = data.image_url;
-    if (data.image_name !== undefined) payload.image_name = data.image_name;
-
-    const { error } = await supabase
-      .from('paint_analysis_history')
-      .update(payload)
-      .eq('id', historyId)
-      .eq('email', email.toLowerCase().trim());
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    console.log('✅ Paint analysis history updated successfully!');
+    const normalizedEmail = email.toLowerCase().trim();
+    const history = await getPaintHistoryArray(normalizedEmail);
+    const nowIso = new Date().toISOString();
+    const updated = history.map((item: any) => {
+      if (item.id !== historyId) return item;
+      return {
+        ...item,
+        ...(data.custom_name !== undefined ? { custom_name: data.custom_name } : {}),
+        ...(data.image_url !== undefined ? { image_url: data.image_url } : {}),
+        ...(data.image_name !== undefined ? { image_name: data.image_name } : {}),
+        updated_at: nowIso,
+      };
+    });
+    await savePaintHistoryArray(normalizedEmail, updated);
     return { success: true };
   } catch (error: any) {
     console.error('❌ Error updating paint analysis history:', error);
@@ -1604,35 +1661,18 @@ export const updatePaintAnalysisHistory = async (email: string, historyId: strin
   }
 };
 
-// ============================================================
-// CHECK IF COLOR ALREADY ANALYZED
-// ============================================================
-
 export const findExistingAnalysisByColor = async (email: string, colorHex: string) => {
-  console.log('🔍 Finding existing analysis for color:', colorHex);
-
   try {
-    const { data, error } = await supabase
-      .from('paint_analysis_history')
-      .select('*')
-      .eq('email', email.toLowerCase().trim())
-      .eq('color_hex', colorHex.toLowerCase())
-      .order('analysis_date', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (error) {
-      console.error('❌ Supabase Error:', error);
-      throw error;
-    }
-
-    if (data) {
-      console.log('✅ Found existing analysis for color:', colorHex);
-    } else {
-      console.log('ℹ️ No existing analysis found for color:', colorHex);
-    }
-
-    return { success: true, data: data || null };
+    const normalizedEmail = email.toLowerCase().trim();
+    const targetHex = colorHex.toLowerCase();
+    const history = await getPaintHistoryArray(normalizedEmail);
+    const matches = history
+      .filter((item: any) => String(item.color_hex || '').toLowerCase() === targetHex)
+      .sort((a, b) =>
+        new Date(b.analysis_date || b.created_at || 0).getTime() -
+        new Date(a.analysis_date || a.created_at || 0).getTime()
+      );
+    return { success: true, data: matches[0] || null };
   } catch (error: any) {
     console.error('❌ Error finding existing analysis:', error);
     return { success: false, error: error.message, data: null };

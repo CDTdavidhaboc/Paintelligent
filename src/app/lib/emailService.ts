@@ -709,14 +709,14 @@ export const validateEmail = (email: string): { valid: boolean; error?: string }
 
 export const checkUserExists = async (email: string) => {
   try {
+    const normalizedEmail = email.toLowerCase().trim();
     const { data, error } = await supabase
       .from('user_data')
       .select('email')
-      .eq('email', email)
+      .eq('email', normalizedEmail)
       .maybeSingle();
 
     if (error) {
-      console.error('❌ Error checking user:', error);
       return { exists: false, error: error.message };
     }
 

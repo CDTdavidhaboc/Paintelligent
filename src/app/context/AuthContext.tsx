@@ -195,11 +195,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (userEmail) {
       const userDataKey = `user_${userEmail}_profileData`;
       const userPictureKey = `user_${userEmail}_profilePicture`;
+      const normalized = userEmail.toLowerCase().trim();
       localStorage.removeItem(userDataKey);
       localStorage.removeItem(userPictureKey);
+      localStorage.removeItem(`paint_analyzer_snapshot_${normalized}`);
+      localStorage.removeItem(`paint_history_snapshot_${normalized}`);
+      localStorage.removeItem(`sales_forecast_snapshot_${normalized}`);
+      sessionStorage.removeItem(`paint_analyzer_snapshot_${normalized}`);
+      sessionStorage.removeItem(`paint_history_snapshot_${normalized}`);
+      sessionStorage.removeItem(`sales_forecast_snapshot_${normalized}`);
 
       void supabase
-        .from("user_data")
+        .from("paint_table")
         .update({
           color_analysis: null,
           uploaded_image: null,

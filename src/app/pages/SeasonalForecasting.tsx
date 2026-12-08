@@ -880,6 +880,8 @@
     const hasModifiedFilesInEditRef = useRef<boolean>(false);
     const lastGeneratedFileSignatureRef = useRef<string>("");
     const editSnapshotSignatureRef = useRef<string | null>(null);
+    const skipNextAutoSaveRef = useRef<boolean>(false);
+    const hasHydratedCloudRef = useRef<boolean>(false);
     const [hasData, setHasData] = useState(false);
     const [isGenerating, setIsGenerating] = useState(false);
     const csvInputRef = useRef<HTMLInputElement | null>(null);
@@ -896,7 +898,7 @@
     const [selectedMonth, setSelectedMonth] = useState("");
     const [timeFilter, setTimeFilter] = useState("all");
     const [chartKey, setChartKey] = useState(0);
-    const [isVisible, setIsVisible] = useState(false);
+    const [isVisible, setIsVisible] = useState(true);
     const [showRemoveDialog, setShowRemoveDialog] = useState(false);
 
     const [productViewMode, setProductViewMode] = useState<"list" | "chart">("list");
@@ -1398,125 +1400,156 @@
     }, [computedProductDetails, originalData]);
 
     useEffect(() => {
+      const applyLoadedData = (data: any) => {
+        if (!data) return;
+        if (data.sales_data || data.forecast_data) {
+          skipNextAutoSaveRef.current = true;
+        }
+        if (data.sales_data) {
+          const loadedName = data.sales_data_name || "Saved Sales Data";
+          setUploadedData(data.sales_data);
+          setUploadedDataName(loadedName);
+          const names = loadedName.split(", ").filter(Boolean);
+          const rowsArray = Array.isArray(data.sales_data) ? data.sales_data : [];
+
+          if (names.length <= 1) {
+            const taggedRows = rowsArray.map((r: any) => ({ ...r, __sourceFile: loadedName }));
+            setUploadedFiles([{ name: loadedName, rows: taggedRows }]);
+          } else {
+            const hasSourceTags = rowsArray.some((r: any) => r && r.__sourceFile);
+            if (hasSourceTags) {
+              setUploadedFiles(
+                names.map((n: string) => ({
+                  name: n,
+                  rows: rowsArray.filter((r: any) => r?.__sourceFile === n),
+                }))
+              );
+            } else {
+              const extractYearFromRow = (row: any): number => {
+                if (row.Year) return parseInt(row.Year);
+                const dateVal = String(row.Date || row["Date"] || "").trim();
+                const match = dateVal.match(/\b(20\d{2})\b/);
+                return match ? parseInt(match[1]) : 0;
+              };
+
+              const remainingPool = [...rowsArray];
+              const reconstructed = names.map((n: string, idx: number) => {
+                const yearMatch = n.match(/\b(20\d{2})\b/);
+                if (yearMatch) {
+                  const targetYear = parseInt(yearMatch[1]);
+                  const matched: any[] = [];
+                  for (let i = remainingPool.length - 1; i >= 0; i--) {
+                    if (extractYearFromRow(remainingPool[i]) === targetYear) {
+                      matched.unshift({ ...remainingPool[i], __sourceFile: n });
+                      remainingPool.splice(i, 1);
+                    }
+                  }
+                  if (matched.length > 0) {
+                    return { name: n, rows: matched };
+                  }
+                }
+                if (idx === names.length - 1) {
+                  return {
+                    name: n,
+                    rows: remainingPool.splice(0).map((r) => ({ ...r, __sourceFile: n })),
+                  };
+                }
+                const chunkSize = Math.ceil(remainingPool.length / (names.length - idx));
+                return {
+                  name: n,
+                  rows: remainingPool.splice(0, chunkSize).map((r) => ({ ...r, __sourceFile: n })),
+                };
+              });
+              setUploadedFiles(reconstructed);
+            }
+          }
+          setIsDataSaved(true);
+          processUploadedData(data.sales_data, true);
+          setHasData(true);
+        }
+
+        if (data.forecast_data) {
+          const strategies = Array.isArray(data.forecast_data.marketingStrategies)
+            ? data.forecast_data.marketingStrategies
+            : [];
+          const hasHighDemand = strategies.some(
+            (s: any) =>
+              (s.categoryType || "").toLowerCase() === "high-demand" ||
+              (s.season || "").toLowerCase().includes("high-demand") ||
+              (s.season || "").toLowerCase().includes("high demand")
+          );
+          const hasSlowMoving = strategies.some(
+            (s: any) =>
+              (s.categoryType || "").toLowerCase() === "slow-moving" ||
+              (s.season || "").toLowerCase().includes("slow-moving") ||
+              (s.season || "").toLowerCase().includes("slow moving")
+          );
+
+          if (hasHighDemand && hasSlowMoving) {
+            setForecastData(data.forecast_data);
+            setForecastStatus("success");
+            setLastGenerated(new Date(data.last_fetched || Date.now()).toLocaleString());
+          } else {
+            setForecastData(null);
+            setForecastStatus("idle");
+          }
+        }
+
+        if (data.last_fetched) {
+          setLastGenerated(new Date(data.last_fetched).toLocaleString());
+        }
+      };
+
       const loadData = async () => {
         if (!userEmail) {
+          hasHydratedCloudRef.current = true;
           setIsLoading(false);
           return;
+        }
+
+        const snapshotKey = `sales_forecast_snapshot_${userEmail.toLowerCase().trim()}`;
+        let restoredFromCache = false;
+        try {
+          const cachedRaw =
+            localStorage.getItem(snapshotKey) ||
+            sessionStorage.getItem(snapshotKey);
+          if (cachedRaw) {
+            applyLoadedData(JSON.parse(cachedRaw));
+            restoredFromCache = true;
+            hasHydratedCloudRef.current = true;
+            setSyncStatus("success");
+            setIsLoading(false);
+          }
+        } catch {
+          // Ignore corrupted cache
         }
 
         try {
           const data = await getSalesForecastData(userEmail);
 
           if (data) {
-            if (data.sales_data) {
-              const loadedName = data.sales_data_name || "Saved Sales Data";
-              setUploadedData(data.sales_data);
-              setUploadedDataName(loadedName);
-              const names = loadedName.split(", ").filter(Boolean);
-              const rowsArray = Array.isArray(data.sales_data) ? data.sales_data : [];
-
-              if (names.length <= 1) {
-                const taggedRows = rowsArray.map((r: any) => ({ ...r, __sourceFile: loadedName }));
-                setUploadedFiles([{ name: loadedName, rows: taggedRows }]);
-              } else {
-                // Check if rows already carry __sourceFile tags
-                const hasSourceTags = rowsArray.some((r: any) => r && r.__sourceFile);
-                if (hasSourceTags) {
-                  setUploadedFiles(
-                    names.map((n: string) => ({
-                      name: n,
-                      rows: rowsArray.filter((r: any) => r?.__sourceFile === n),
-                    }))
-                  );
-                } else {
-                  // Partition legacy untagged rows by year matching the filename (or evenly across files)
-                  const extractYearFromRow = (row: any): number => {
-                    if (row.Year) return parseInt(row.Year);
-                    const dateVal = String(row.Date || row["Date"] || "").trim();
-                    const match = dateVal.match(/\b(20\d{2})\b/);
-                    return match ? parseInt(match[1]) : 0;
-                  };
-
-                  const remainingPool = [...rowsArray];
-                  const reconstructed = names.map((n: string, idx: number) => {
-                    const yearMatch = n.match(/\b(20\d{2})\b/);
-                    if (yearMatch) {
-                      const targetYear = parseInt(yearMatch[1]);
-                      const matched: any[] = [];
-                      for (let i = remainingPool.length - 1; i >= 0; i--) {
-                        if (extractYearFromRow(remainingPool[i]) === targetYear) {
-                          matched.unshift({ ...remainingPool[i], __sourceFile: n });
-                          remainingPool.splice(i, 1);
-                        }
-                      }
-                      if (matched.length > 0) {
-                        return { name: n, rows: matched };
-                      }
-                    }
-                    if (idx === names.length - 1) {
-                      return {
-                        name: n,
-                        rows: remainingPool.splice(0).map((r) => ({ ...r, __sourceFile: n })),
-                      };
-                    }
-                    const chunkSize = Math.ceil(remainingPool.length / (names.length - idx));
-                    return {
-                      name: n,
-                      rows: remainingPool.splice(0, chunkSize).map((r) => ({ ...r, __sourceFile: n })),
-                    };
-                  });
-                  setUploadedFiles(reconstructed);
-                }
-              }
-              setIsDataSaved(true);
-              processUploadedData(data.sales_data, true);
-              setHasData(true);
+            applyLoadedData(data);
+            try {
+              localStorage.setItem(snapshotKey, JSON.stringify(data));
+            } catch {
+              // Ignore storage quota issues
             }
-
-            if (data.forecast_data) {
-              const strategies = Array.isArray(data.forecast_data.marketingStrategies)
-                ? data.forecast_data.marketingStrategies
-                : [];
-              const hasHighDemand = strategies.some(
-                (s: any) =>
-                  (s.categoryType || "").toLowerCase() === "high-demand" ||
-                  (s.season || "").toLowerCase().includes("high-demand") ||
-                  (s.season || "").toLowerCase().includes("high demand")
-              );
-              const hasSlowMoving = strategies.some(
-                (s: any) =>
-                  (s.categoryType || "").toLowerCase() === "slow-moving" ||
-                  (s.season || "").toLowerCase().includes("slow-moving") ||
-                  (s.season || "").toLowerCase().includes("slow moving")
-              );
-
-              if (hasHighDemand && hasSlowMoving) {
-                setForecastData(data.forecast_data);
-                setForecastStatus("success");
-                setLastGenerated(new Date(data.last_fetched || Date.now()).toLocaleString());
-              } else {
-                setForecastData(null);
-                setForecastStatus("idle");
-              }
-            }
-
-            if (data.last_fetched) {
-              setLastGenerated(new Date(data.last_fetched).toLocaleString());
-            }
-
             setSyncStatus("success");
-          } else {
+          } else if (!restoredFromCache) {
             setSyncStatus("idle");
             setSyncMessage("No saved data found");
             setHasData(false);
           }
         } catch (error) {
           console.error("Error loading user data:", error);
-          setSyncStatus("error");
-          setSyncMessage("❌ Failed to load data from cloud");
-          showNotification("❌ Failed to load data from cloud", "error");
-          setHasData(false);
+          if (!restoredFromCache) {
+            setSyncStatus("error");
+            setSyncMessage("❌ Failed to load data from cloud");
+            showNotification("❌ Failed to load data from cloud", "error");
+            setHasData(false);
+          }
         } finally {
+          hasHydratedCloudRef.current = true;
           setIsLoading(false);
         }
       };
@@ -1532,16 +1565,30 @@
         setSyncMessage("🔄 Syncing to cloud...");
 
         try {
+          const lastFetchedIso = lastGenerated
+            ? new Date(lastGenerated).toISOString()
+            : null;
           const success = await saveSalesForecastData(userEmail, {
-            sales_data: uploadedData,
+            sales_data: uploadedData ?? undefined,
             sales_data_name: uploadedDataName,
             forecast_data: forecastData,
-            last_fetched: lastGenerated
-              ? new Date(lastGenerated).toISOString()
-              : null,
+            last_fetched: lastFetchedIso,
           });
 
           if (success) {
+            try {
+              localStorage.setItem(
+                `sales_forecast_snapshot_${userEmail.toLowerCase().trim()}`,
+                JSON.stringify({
+                  sales_data: uploadedData ?? null,
+                  sales_data_name: uploadedDataName || null,
+                  forecast_data: forecastData ?? null,
+                  last_fetched: lastFetchedIso,
+                })
+              );
+            } catch {
+              // Ignore quota errors
+            }
             setSyncStatus("success");
             setSyncMessage("✅ Data synced to cloud");
           } else {
@@ -1558,7 +1605,12 @@
       };
 
       const timeoutId = setTimeout(() => {
-        if (userEmail && (uploadedData || forecastData)) {
+        if (!userEmail || !hasHydratedCloudRef.current) return;
+        if (skipNextAutoSaveRef.current) {
+          skipNextAutoSaveRef.current = false;
+          return;
+        }
+        if (uploadedData || forecastData) {
           saveToCloud();
         }
       }, 2000);
@@ -2801,8 +2853,8 @@
       <div
         className={`
           forecast-page min-h-screen space-y-5 bg-[#f3f7f4] px-4 py-5 sm:px-6 lg:px-8 lg:py-7 
-          transition-all duration-700 ease-out
-          ${isVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-5"}
+          transition-opacity duration-150 ease-out
+          ${isVisible ? "opacity-100" : "opacity-0"}
           ${!hasData && !salesData.length && !uploadedData ? 'h-screen overflow-hidden' : ''}
         `}
       >

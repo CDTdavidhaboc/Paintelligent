@@ -77,7 +77,7 @@ export default function UserProfile() {
   const [notificationMessage, setNotificationMessage] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [localAddress, setLocalAddress] = useState('');
-  const [isVisible, setIsVisible] = useState(false);
+  const [isVisible, setIsVisible] = useState(true);
   const [showLogoutDialog, setShowLogoutDialog] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -151,6 +151,29 @@ export default function UserProfile() {
       }
 
       console.log("🔄 Loading user data for:", userEmail);
+
+      // Show cached profile instantly, then refresh from Supabase in the background
+      try {
+        const cachedProfileRaw = localStorage.getItem(getUserStorageKey('profileData'));
+        const cachedPicture = localStorage.getItem(getUserStorageKey('profilePicture'));
+        if (cachedProfileRaw) {
+          const cachedProfile = JSON.parse(cachedProfileRaw);
+          if (!cachedProfile.email) cachedProfile.email = userEmail;
+          cachedProfile.phone = sanitizePhone(cachedProfile.phone || "");
+          cachedProfile.contacts = (cachedProfile.contacts || []).map(normalizeContact);
+          setUserData(cachedProfile);
+          setTempUserData(cachedProfile);
+          setLocalAddress(cachedProfile.address || '');
+          setIsNewUser(false);
+          if (cachedPicture) {
+            setProfilePicture(cachedPicture);
+            setTempProfilePicture(cachedPicture);
+          }
+          setIsLoading(false);
+        }
+      } catch {
+        // Ignore corrupted cache
+      }
 
       try {
         const supabaseData = await getUserData(userEmail);
@@ -1069,8 +1092,8 @@ export default function UserProfile() {
       <div
         className={`
           user-profile-page min-h-max space-y-6 bg-[#f3f7f4] px-4 py-5 sm:px-6 lg:px-8 lg:py-7
-          transition-all duration-700 ease-out
-          ${isVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-5"}
+          transition-opacity duration-150 ease-out
+          ${isVisible ? "opacity-100" : "opacity-0"}
         `}
       >
         <style>{`
