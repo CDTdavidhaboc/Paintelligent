@@ -267,9 +267,8 @@ const resolveUnitVolumeLiters = (component: {
 };
 
 const PRICING_CALIBRATION = {
-  RETAIL_MIX_MULTIPLIER: 1.15,
-  DECANTING_BASE_SHARE: 0.22,
-  MIN_FLOOR_PER_100ML_PHP: 14.5,
+  COUNTER_PRICE_PER_250ML_PHP: 75.0,
+  COUNTER_RATE_PER_ML_PHP: 75.0 / 250, // ₱0.30 per mL (Garcia Paint Center counter rate: ₱75.00 per 250 mL)
   DEFAULT_FALLBACK_UNIT_PRICE_PHP: 145,
 };
 
@@ -306,28 +305,15 @@ const calculateCalibratedComponentPrice = (
   const unitVolumeL = resolveUnitVolumeLiters(component);
   const unitVolumeMl = Math.max(unitVolumeL * 1000, 100);
 
-  const pricePerMl = unitPrice / unitVolumeMl;
-  const volumetricCost =
-    pricePerMl * amountMl * PRICING_CALIBRATION.RETAIL_MIX_MULTIPLIER;
+  // Cost per mL from container price vs. Garcia Paint Center counter rate (₱75.00 / 250 mL = ₱0.30 / mL)
+  const containerCostPerMl = unitPrice / unitVolumeMl;
+  const effectiveRatePerMl = Math.max(
+    PRICING_CALIBRATION.COUNTER_RATE_PER_ML_PHP,
+    containerCostPerMl,
+  );
 
-  const batchScaleLiters = batchSizeLiters;
-  const decantingAllowance =
-    unitPrice * PRICING_CALIBRATION.DECANTING_BASE_SHARE * batchScaleLiters;
-
-  const calibratedCost = volumetricCost + decantingAllowance;
-
-  // Only apply the fixed 14.50 floor when using fallback pricing; when the user sets or edits a unit price, scale directly with unitPrice
-  if (hasExplicitEstPrice) {
-    return Number(calibratedCost.toFixed(2));
-  }
-
-  const batchUnits100Ml = (batchSizeLiters * 1000) / 100;
-  const minimumComponentFloor =
-    batchUnits100Ml * PRICING_CALIBRATION.MIN_FLOOR_PER_100ML_PHP;
-
-  const finalPrice = Math.max(calibratedCost, minimumComponentFloor);
-
-  return Number(finalPrice.toFixed(2));
+  const componentSellingPrice = amountMl * effectiveRatePerMl;
+  return Number(componentSellingPrice.toFixed(2));
 };
 
 // ============================================================================
@@ -1966,7 +1952,8 @@ Important rules:
 9. Percentages must total exactly 100.
 10. amountMl values must total exactly ${targetMl} ml.
 11. Calculate amountMl = (percentage / 100) * ${targetMl} for each component.
-12. Return ONLY valid JSON. Do not include markdown.
+12. For applicationGuide, include practical surface preparation (cleaning, sanding, priming as appropriate), application steps, tools, drying/recoating intervals, and product-specific safety precautions (ventilation, PPE, and flammability/solvent handling for enamel or oil-based paints). NEVER override or contradict official manufacturer label directions or safety instructions.
+13. Return ONLY valid JSON. Do not include markdown.
 
 Required JSON format:
 {
@@ -2331,6 +2318,18 @@ Required JSON format:
       const containerVolumeL = resolveUnitVolumeLiters(c);
       const containerVolumeMl = Math.max(containerVolumeL * 1000, 100);
       const containersNeeded = Math.max(1, Math.ceil(c.amountMl / containerVolumeMl));
+      const availableUnits = Math.max(0, toNumber(c.stockLevel, 0));
+      const availableMl = Number((availableUnits * containerVolumeMl).toFixed(1));
+      const isInsufficient = availableUnits <= 0 || availableUnits < containersNeeded || c.amountMl > availableMl;
+      const shortageUnits = Math.max(0, containersNeeded - availableUnits);
+      const dynamicStockStatus =
+        availableUnits <= 0
+          ? "out_of_stock"
+          : isInsufficient
+            ? "insufficient"
+            : availableUnits - containersNeeded <= 2
+              ? "low"
+              : "adequate";
 
       return {
         ...c,
@@ -2338,6 +2337,11 @@ Required JSON format:
         scaledAmountL: (c.amountMl / 1000).toFixed(3),
         containerVolumeL,
         containersNeeded,
+        availableUnits,
+        availableMl,
+        isInsufficient,
+        shortageUnits,
+        dynamicStockStatus,
         scaledPrice: calibratedPrice,
       };
     });
@@ -3340,6 +3344,46 @@ Required JSON format:
                   </div>
                 </div>
 
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3.5 py-2 text-xs text-emerald-900">
+                  <div className="flex items-center gap-1.5">
+                    <Clock className="size-3.5 text-[#174d32]" />
+                    <span>
+                      <strong>Inventory File:</strong>{" "}
+                      {uploadedDataName || "Uploaded inventory"} ·{" "}
+                      <strong>Last Updated:</strong>{" "}
+                      {lastFetched
+                        ? lastFetched.toLocaleString()
+                        : "From uploaded file (re-upload to sync current shelf stock)"}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-emerald-700">
+                    Recorded file stock (not live shelf sensor)
+                  </span>
+                </div>
+
+                {scaledComponents.some((c) => c.isInsufficient) && (
+                  <div className="mb-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900">
+                    <div className="flex items-center gap-2 font-semibold text-red-800">
+                      <AlertTriangle className="size-4 shrink-0 text-red-600" />
+                      <span>
+                        Insufficient Recorded Stock — This {batchSizeLiters}L formulation is not immediately feasible with current uploaded inventory:
+                      </span>
+                    </div>
+                    <ul className="mt-1.5 list-disc pl-6 space-y-0.5 text-red-800">
+                      {scaledComponents
+                        .filter((c) => c.isInsufficient)
+                        .map((c, idx) => (
+                          <li key={idx}>
+                            <strong>{c.product}</strong>: requires {c.scaledAmountMl} mL ({c.containersNeeded}{" "}
+                            {c.containersNeeded === 1 ? "unit" : "units"}), only {c.availableUnits}{" "}
+                            {c.availableUnits === 1 ? "unit" : "units"} ({c.availableMl.toFixed(0)} mL) recorded (short by{" "}
+                            {c.shortageUnits} {c.shortageUnits === 1 ? "unit" : "units"}).
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
+                )}
+
                 <div className="overflow-x-auto">
                   <Table>
                     <TableHeader>
@@ -3409,28 +3453,29 @@ Required JSON format:
                           </TableCell>
                           <TableCell>
                             <div className="flex flex-col gap-1">
-                              <span className="text-xs text-gray-500">
-                                {c.stockLevel} units
+                              <span className="text-xs text-gray-700 whitespace-nowrap">
+                                Avail: <strong>{c.availableUnits}</strong> ({c.availableMl.toFixed(0)} mL)
+                              </span>
+                              <span className="text-[11px] text-gray-500 whitespace-nowrap">
+                                Req: {c.containersNeeded} ({c.scaledAmountMl} mL)
                               </span>
                               <Badge
                                 variant="secondary"
                                 className={
-                                  c.stockStatus === "adequate"
-                                    ? "bg-green-100 text-green-800 text-xs"
-                                    : c.stockStatus === "low"
-                                      ? "bg-yellow-100 text-yellow-800 text-xs"
-                                      : c.stockStatus === "critical"
-                                        ? "bg-orange-100 text-orange-800 text-xs"
-                                        : "bg-red-100 text-red-800 text-xs"
+                                  c.dynamicStockStatus === "adequate"
+                                    ? "bg-green-100 text-green-800 text-xs w-fit"
+                                    : c.dynamicStockStatus === "low"
+                                      ? "bg-yellow-100 text-yellow-800 text-xs w-fit"
+                                      : "bg-red-100 text-red-800 text-xs w-fit"
                                 }
                               >
-                                {c.stockStatus === "adequate"
+                                {c.dynamicStockStatus === "adequate"
                                   ? "✓ Adequate"
-                                  : c.stockStatus === "low"
-                                    ? "⚠ Low"
-                                    : c.stockStatus === "critical"
-                                      ? "⚠ Critical"
-                                      : "✕ Out"}
+                                  : c.dynamicStockStatus === "low"
+                                    ? "⚠ Low Stock"
+                                    : c.dynamicStockStatus === "insufficient"
+                                      ? `✕ Insufficient (-${c.shortageUnits})`
+                                      : "✕ Out of Stock"}
                               </Badge>
                             </div>
                           </TableCell>
@@ -3514,6 +3559,13 @@ Required JSON format:
                       )}
                     </div>
                   )}
+                  <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-3 text-xs text-amber-900">
+                    <AlertTriangle className="size-4 shrink-0 text-amber-600 mt-0.5" />
+                    <p className="leading-relaxed">
+                      <span className="font-semibold">Manufacturer Safety Notice:</span>{" "}
+                      Always follow official product can labels, surface preparation guidelines, and Safety Data Sheet (SDS) precautions for each listed paint product. AI-generated guidance never overrides manufacturer safety instructions.
+                    </p>
+                  </div>
                 </CardContent>
               </Card>
             )}

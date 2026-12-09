@@ -143,8 +143,9 @@
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
   ];
 
+  // Philippine Type I climate (Batangas): Dry Season = Jan–May (0–4), Rainy Season = Jun–Dec (5–11)
   const SEASON_FOR_MONTH = (monthIndex: number): string => {
-    if (monthIndex >= 10 || monthIndex <= 3) return "Dry";
+    if (monthIndex >= 0 && monthIndex <= 4) return "Dry";
     return "Rainy";
   };
 
@@ -1336,6 +1337,7 @@
       if (!computedProductDetails.length || !originalData.length) return [];
 
       const SLOW_UNIT_THRESHOLD = 10;
+      const MIN_ACTIVE_MONTHS_FOR_SLOW = 3; // Avoid flagging newly introduced products as slow-moving
 
       let maxYear = 0;
       let maxMonthIdx = -1;
@@ -1351,9 +1353,11 @@
       if (maxYear === 0) return [];
 
       const MONTHS_WINDOW = 12;
-      const cutoffOrdinal = maxYear * 12 + maxMonthIdx - (MONTHS_WINDOW - 1);
+      const maxOrdinal = maxYear * 12 + maxMonthIdx;
+      const cutoffOrdinal = maxOrdinal - (MONTHS_WINDOW - 1);
 
       const unitsInWindow: Record<string, number> = {};
+      const firstSeenOrdinal: Record<string, number> = {};
       const metaByProduct: Record<
         string,
         { name: string; dryUnits: number; rainyUnits: number; totalRevenue: number; volumeUsed: number; pricePerMl: number }
@@ -1363,11 +1367,15 @@
         const mi = MONTH_NAMES.indexOf(rec.month.substring(0, 3));
         if (mi === -1) return;
         const ordinal = rec.year * 12 + mi;
-        if (ordinal < cutoffOrdinal) return;
 
         const cleanBrand = (rec.brand || "Unknown").trim().replace(/\s+/g, " ");
         const cleanProduct = (rec.product || "Unknown").trim().replace(/\s+/g, " ");
         const key = `${cleanBrand.toLowerCase()}__${cleanProduct.toLowerCase()}`;
+        if (firstSeenOrdinal[key] === undefined || ordinal < firstSeenOrdinal[key]) {
+          firstSeenOrdinal[key] = ordinal;
+        }
+        if (ordinal < cutoffOrdinal) return;
+
         unitsInWindow[key] = (unitsInWindow[key] || 0) + (rec.unitsSold || 0);
       });
 
@@ -1383,7 +1391,12 @@
       });
 
       return Object.entries(unitsInWindow)
-        .filter(([key, units]) => units < SLOW_UNIT_THRESHOLD && metaByProduct[key])
+        .filter(([key, units]) => {
+          if (!metaByProduct[key]) return false;
+          const activeMonths = maxOrdinal - (firstSeenOrdinal[key] ?? maxOrdinal) + 1;
+          // Exclude newly introduced products (< 3 months of recorded availability) from Slow-Moving
+          return units < SLOW_UNIT_THRESHOLD && activeMonths >= MIN_ACTIVE_MONTHS_FOR_SLOW;
+        })
         .sort((a, b) => a[1] - b[1])
         .map(([key, units]) => {
           const meta = metaByProduct[key];
@@ -2262,17 +2275,21 @@
       return { phi1, phi2, c };
     };
 
+    const CLIENT_FORECAST_TOLERANCE_PHP = 5000;
+
     const calculateARForecast = (historicalData: SalesRecord[]): any[] => {
       if (historicalData.length < 3) {
-        const avg = historicalData.reduce((sum, r) => sum + r.sales, 0) / historicalData.length;
+        const avg = Math.round(
+          historicalData.reduce((sum, r) => sum + r.sales, 0) / (historicalData.length || 1)
+        );
         return Array(3)
           .fill(null)
           .map((_, i) => ({
             month: `Month ${i + 1}`,
-            sales: Math.round(avg),
+            sales: avg,
             season: "Dry",
-            upperBound: Math.round(avg * 1.15),
-            lowerBound: Math.round(avg * 0.85),
+            upperBound: avg + CLIENT_FORECAST_TOLERANCE_PHP,
+            lowerBound: Math.max(avg - CLIENT_FORECAST_TOLERANCE_PHP, 0),
           }));
       }
 
@@ -2326,12 +2343,16 @@
         );
         const season = existingRecord?.season || SEASON_FOR_MONTH(nextIndex);
 
+        const roundedPrediction = Math.round(finalPrediction);
+
         forecast.push({
           month: `${monthName} ${nextYear}`,
-          sales: Math.round(finalPrediction),
+          sales: roundedPrediction,
           season: season,
-          upperBound: Math.round(finalPrediction + marginOfError),
-          lowerBound: Math.round(Math.max(finalPrediction - marginOfError, 0)),
+          upperBound: roundedPrediction + CLIENT_FORECAST_TOLERANCE_PHP,
+          lowerBound: Math.max(roundedPrediction - CLIENT_FORECAST_TOLERANCE_PHP, 0),
+          tolerancePhp: CLIENT_FORECAST_TOLERANCE_PHP,
+          statisticalMarginOfError: Math.round(marginOfError),
         });
 
         prevPrev = prev;
@@ -2512,7 +2533,8 @@
   TASK 1 (Product-Specific Marketing Strategies):
   CRITICAL RULE: Every single strategy MUST follow the exact format:
   "Strategy Name: Strategy description explicitly mentioning the specific product name"
-  For example: "80% Clearance Discount: Give an 80% discount on Weber R-25 Acrylic Thinner LT when bundled with any gallon of primer to quickly clear stagnant stock." or "Contractor Bulk Rebate: Offer a 10% rebate on Davies CS-88 Solo Flat White Latex GAL for orders of 10 gallons or more."
+  Use ONLY exact product names and verified sales figures from the data above. Do not invent product names, prices, or sales numbers not present in the provided records.
+  For example: "Clearance Bundle: Pair Weber R-25 Acrylic Thinner LT with a compatible primer to move slow-selling stock." or "Contractor Bulk Rebate: Offer a modest bulk rebate on Davies CS-88 Solo Flat White Latex GAL for contractor orders."
   Use simple words and make sure it is attainable for a small paint center. Do not use markdown bold asterisks (**).
   1. "Dry Season" (categoryType: "seasonal"):
      - Generate exactly 5 strategies — one for each of the 5 RANDOMLY SELECTED DRY SEASON PRODUCTS (${selectedDryProducts.join(", ")}). Format each as "Strategy Name: Description mentioning [Product Name]".
@@ -2612,8 +2634,11 @@
 
         const aiResult = JSON.parse(cleaned);
 
+        const validProductNames = new Set(productMonthlySummary.map((p) => p.category));
         const aiStockRecommendations = Array.isArray(aiResult.stockRecommendations)
-          ? aiResult.stockRecommendations.map((rec: any) => {
+          ? aiResult.stockRecommendations
+              .filter((rec: any) => validProductNames.has(String(rec?.category || "").trim()))
+              .map((rec: any) => {
               const categoryName = String(rec.category || "").trim();
               const rawHistory = perMonthUnitsByProduct[categoryName] || [];
               const aiItems = Array.isArray(rec.items) ? rec.items : [];
@@ -2636,16 +2661,19 @@
                 const mIdx = MONTH_NAMES.indexOf(monthStr);
                 if (mIdx === -1) return;
                 const ref = monthlyRefMap.get(monthStr);
-                const unitsNum = Number(item.units ?? ref?.avgUnits ?? 0);
-                const recNum = Number(item.recommended ?? item.recommendedStock ?? unitsNum);
+                const baseUnits = ref ? ref.avgUnits : Math.max(0, Number(item.units ?? 0));
+                const rawRec = Number(item.recommended ?? item.recommendedStock ?? baseUnits);
+                // Guard numerical consistency: keep recommended within sensible bounds of verified historical baseline
+                const maxReasonable = Math.max(baseUnits * 2, baseUnits + 50);
+                const boundedRec = Math.max(Math.max(1, baseUnits), Math.min(maxReasonable, Math.round(rawRec)));
 
                 const existing = itemsByMonth.get(monthStr);
                 if (!existing || Number(item.year) === 2025) {
                   itemsByMonth.set(monthStr, {
                     month: monthStr,
                     year: 2025,
-                    units: ref ? ref.avgUnits : unitsNum,
-                    recommended: Math.max(1, Math.round(recNum)),
+                    units: baseUnits,
+                    recommended: boundedRec,
                     monthIdx: mIdx,
                   });
                 }
@@ -2701,8 +2729,39 @@
         showNotification("✅ Marketing strategies generated successfully!", "success");
       } catch (error) {
         console.error("AI Generation Error:", error);
+        // Graceful fallback: keep verified local AR(2) forecasts, product rankings, and deterministic stock baselines accessible
+        const fallbackForecast = calculateARForecast(salesData);
+        const fallbackStockRecs = computedProductDetails.map((p) => {
+          const fullName = `${(p.brand || "").trim()} ${(p.product || "").trim()}`.trim();
+          const rawHistory = perMonthUnitsByProduct[fullName] || [];
+          const isHighVol = bestSellingProducts.some((b) => b.name === fullName);
+          const multiplier = isHighVol ? 1.2 : 1.12;
+          const items = MONTH_NAMES.map((mName) => {
+            const matching = rawHistory.filter((h) => h.month === mName);
+            if (matching.length === 0) return null;
+            const avgU = Math.round(matching.reduce((s, h) => s + h.units, 0) / matching.length);
+            return {
+              month: mName,
+              year: 2025,
+              units: avgU,
+              recommended: Math.max(avgU + 1, Math.round(avgU * multiplier)),
+            };
+          }).filter(Boolean);
+          return {
+            category: fullName,
+            action: isHighVol ? "Increase" : "Maintain",
+            items,
+          };
+        });
+        setForecastData((prev: any) => ({
+          bestSellingProducts,
+          slowMovingProducts,
+          stockRecommendations: prev?.stockRecommendations?.length ? prev.stockRecommendations : fallbackStockRecs,
+          marketingStrategies: prev?.marketingStrategies || [],
+          forecast: fallbackForecast,
+        }));
         setForecastStatus("error");
-        showNotification("Failed to generate strategies. Please try again.", "error");
+        showNotification("AI advisory unavailable right now; verified AR(2) forecast and sales reports remain accessible.", "error");
       } finally {
         setIsGenerating(false);
       }
@@ -2724,15 +2783,18 @@
 
     const forecastChartData = useMemo(() => {
       if (!forecastData?.forecast) return [];
-      return forecastData.forecast.map((item: any, index: number) => ({
-        id: `forecast-${index}`,
-        month: item.month,
-        sales: item.sales,
-        season: item.season ?? "Dry",
-        isForecast: true,
-        upperBound: item.upperBound ?? null,
-        lowerBound: item.lowerBound ?? null,
-      }));
+      return forecastData.forecast.map((item: any, index: number) => {
+        const forecastSales = Math.round(Number(item.sales) || 0);
+        return {
+          id: `forecast-${index}`,
+          month: item.month,
+          sales: forecastSales,
+          season: item.season ?? "Dry",
+          isForecast: true,
+          upperBound: forecastSales + CLIENT_FORECAST_TOLERANCE_PHP,
+          lowerBound: Math.max(forecastSales - CLIENT_FORECAST_TOLERANCE_PHP, 0),
+        };
+      });
     }, [forecastData]);
 
     const availableMonths = useMemo(
@@ -2824,6 +2886,16 @@
       [salesData]
     );
 
+    const dryMonthsCount = useMemo(
+      () => salesData.filter((row) => row.season === "Dry").length,
+      [salesData]
+    );
+
+    const rainyMonthsCount = useMemo(
+      () => salesData.filter((row) => row.season === "Rainy").length,
+      [salesData]
+    );
+
     const drySales = useMemo(
       () =>
         salesData
@@ -2838,6 +2910,16 @@
           .filter((row) => row.season === "Rainy")
           .reduce((sum, row) => sum + row.sales, 0),
       [salesData]
+    );
+
+    const dryMonthlyAvg = useMemo(
+      () => (dryMonthsCount > 0 ? Math.round(drySales / dryMonthsCount) : 0),
+      [drySales, dryMonthsCount]
+    );
+
+    const rainyMonthlyAvg = useMemo(
+      () => (rainyMonthsCount > 0 ? Math.round(rainySales / rainyMonthsCount) : 0),
+      [rainySales, rainyMonthsCount]
     );
 
     const isDataLoaded = uploadedData !== null && uploadedData.length > 0;
@@ -3252,12 +3334,12 @@
                       <h2 className="text-2xl font-bold text-green-700">
                         ₱{drySales.toLocaleString()}
                       </h2>
-                      <p className="text-xs text-gray-500 mt-1">
-                        {salesData.filter((r) => r.season === "Dry").length} Months
+                      <p className="text-xs font-medium text-green-700/90 mt-1">
+                        Avg ₱{dryMonthlyAvg.toLocaleString()}/mo • {dryMonthsCount} {dryMonthsCount === 1 ? "Month" : "Months"}
                       </p>
                     </div>
                     <div className="rounded-xl bg-green-100 p-3">
-                      {drySales > rainySales ? (
+                      {dryMonthlyAvg >= rainyMonthlyAvg ? (
                         <TrendingUp className="size-7 text-green-700" />
                       ) : (
                         <TrendingDown className="size-7 text-green-700" />
@@ -3278,12 +3360,12 @@
                       <h2 className="text-2xl font-bold text-blue-700">
                         ₱{rainySales.toLocaleString()}
                       </h2>
-                      <p className="text-xs text-gray-500 mt-1">
-                        {salesData.filter((r) => r.season === "Rainy").length} Months
+                      <p className="text-xs font-medium text-blue-700/90 mt-1">
+                        Avg ₱{rainyMonthlyAvg.toLocaleString()}/mo • {rainyMonthsCount} {rainyMonthsCount === 1 ? "Month" : "Months"}
                       </p>
                     </div>
                     <div className="rounded-xl bg-blue-100 p-3">
-                      {rainySales > drySales ? (
+                      {rainyMonthlyAvg > dryMonthlyAvg ? (
                         <TrendingUp className="size-7 text-blue-700" />
                       ) : (
                         <TrendingDown className="size-7 text-blue-500" />
@@ -3304,7 +3386,7 @@
                         : `Weekly Sales Analysis • ${selectedMonth}`}
                     </CardTitle>
                     <CardDescription>
-                      3-month forecast using Autoregressive (AR-2) model with 95% confidence intervals
+                      3-month forecast using Autoregressive (AR-2) model with ±₱5,000 tolerance band
                     </CardDescription>
                   </div>
                   <div className="flex items-center gap-3 flex-wrap">
@@ -3630,7 +3712,7 @@
                           strokeDasharray="4 4"
                           strokeLinecap="round"
                           dot={false}
-                          name="Upper Bound (95%)"
+                          name="Upper Bound (+₱5,000)"
                         />
                         <Line
                           type="monotone"
@@ -3641,7 +3723,7 @@
                           strokeDasharray="4 4"
                           strokeLinecap="round"
                           dot={false}
-                          name="Lower Bound (95%)"
+                          name="Lower Bound (-₱5,000)"
                         />
                       </>
                     ) : (
