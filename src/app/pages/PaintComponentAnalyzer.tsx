@@ -362,6 +362,53 @@ const isHardwareProduct = (item: any) => {
   );
 };
 
+const getPaintChemistryFamily = (item: any): "water_based" | "solvent_based" | "universal_tint" | "unknown" => {
+  const haystack =
+    `${item?.product ?? ""} ${item?.category ?? ""} ${item?.paintType ?? ""}`.toLowerCase();
+
+  if (
+    haystack.includes("colorant") ||
+    haystack.includes("tinter") ||
+    haystack.includes("tint ") ||
+    haystack.includes("tinting")
+  ) {
+    if (haystack.includes("oil") || haystack.includes("alkyd") || haystack.includes("enamel")) {
+      return "solvent_based";
+    }
+    if (haystack.includes("latex") || haystack.includes("acrylic") || haystack.includes("water")) {
+      return "water_based";
+    }
+    return "universal_tint";
+  }
+
+  if (
+    haystack.includes("enamel") ||
+    haystack.includes("alkyd") ||
+    haystack.includes("oil-based") ||
+    haystack.includes("oil based") ||
+    haystack.includes("lacquer") ||
+    haystack.includes("varnish") ||
+    haystack.includes("wood stain") ||
+    haystack.includes("solvent")
+  ) {
+    return "solvent_based";
+  }
+
+  if (
+    haystack.includes("latex") ||
+    haystack.includes("acrylic") ||
+    haystack.includes("elastomeric") ||
+    haystack.includes("water-based") ||
+    haystack.includes("water based") ||
+    haystack.includes("wall paint") ||
+    haystack.includes("masonry")
+  ) {
+    return "water_based";
+  }
+
+  return "unknown";
+};
+
 const isPaintFormulationProduct = (item: any) => {
   if (
     !isResidentialProduct(item) ||
@@ -676,39 +723,74 @@ const LEGACY_TRANSPARENT_CYAN_BASE64 =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAYAAABw4pVUAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABPSURBVHhe7dExAQAgEAAg47+nrYHfFMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHgbF5wAAAFmJYEqAAAAAElFTkSuQmCC";
 
 /**
+ * Normalize mixing ratios & quantities so percentages sum to 100% and volumes sum to exact targetMl,
+ * preventing negative quantities or mathematically inconsistent formulations (Comments #46 & #47).
+ */
+const normalizeBatchComponents = (
+  components: PaintComponent[],
+  batchSizeLiters: number,
+): PaintComponent[] => {
+  const safeBatch = Number.isFinite(batchSizeLiters) && batchSizeLiters > 0 ? batchSizeLiters : 0.1;
+  const targetMl = Number((safeBatch * 1000).toFixed(1));
+
+  const valid = components
+    .map((c) => {
+      const pct = Math.max(0, toNumber(c.percentage, 0));
+      const ml = Math.max(0, toNumber(c.amountMl, 0));
+      return { ...c, percentage: pct, amountMl: ml };
+    })
+    .filter((c) => c.percentage > 0 || c.amountMl > 0);
+
+  if (valid.length === 0) return [];
+
+  const totalOrigMl = valid.reduce((sum, c) => sum + c.amountMl, 0);
+  const totalPct = valid.reduce((sum, c) => sum + c.percentage, 0);
+
+  const shares = valid.map((c) =>
+    totalOrigMl > 0 ? c.amountMl / totalOrigMl : totalPct > 0 ? c.percentage / totalPct : 0,
+  );
+
+  const sumShares = shares.reduce((s, x) => s + x, 0);
+  if (sumShares <= 0) return [];
+
+  const roundedPcts = shares.map((w) => Number((w * 100).toFixed(1)));
+  const roundedMls = shares.map((w) => Number((w * targetMl).toFixed(1)));
+
+  // Adjust largest component by rounding residual so totals match 100.0% and targetMl exactly
+  let maxIdx = 0;
+  for (let i = 1; i < shares.length; i++) {
+    if (shares[i] > shares[maxIdx]) maxIdx = i;
+  }
+  const pctDiff = Number((100 - roundedPcts.reduce((s, x) => s + x, 0)).toFixed(1));
+  const mlDiff = Number((targetMl - roundedMls.reduce((s, x) => s + x, 0)).toFixed(1));
+  roundedPcts[maxIdx] = Math.max(0, Number((roundedPcts[maxIdx] + pctDiff).toFixed(1)));
+  roundedMls[maxIdx] = Math.max(0, Number((roundedMls[maxIdx] + mlDiff).toFixed(1)));
+
+  return valid.map((c, idx) => ({
+    ...c,
+    percentage: roundedPcts[idx],
+    amountMl: roundedMls[idx],
+  }));
+};
+
+/**
  * Helper to calibrate all components in a ColorAnalysis object for a given batchSizeLiters.
  */
 const calibrateAnalysisPricing = (
   components: PaintComponent[],
   batchSizeLiters: number,
 ): { calibratedComponents: PaintComponent[]; calibratedTotalPrice: number } => {
-  const targetMl = batchSizeLiters * 1000;
-  const totalPct = components.reduce(
-    (sum, c) => sum + toNumber(c.percentage, 0),
-    0,
-  );
-  const totalOrigMl = components.reduce(
-    (sum, c) => sum + toNumber(c.amountMl, 0),
-    0,
-  );
+  const normalized = normalizeBatchComponents(components, batchSizeLiters);
 
-  const calibratedComponents = components.map((c) => {
-    let amountMl = toNumber(c.amountMl, 0);
-    if (totalOrigMl > 0) {
-      amountMl = (amountMl / totalOrigMl) * targetMl;
-    } else if (totalPct > 0) {
-      amountMl = (toNumber(c.percentage, 0) / totalPct) * targetMl;
-    }
-
+  const calibratedComponents = normalized.map((c) => {
     const calibratedPrice = calculateCalibratedComponentPrice(
       c,
-      amountMl,
+      c.amountMl,
       batchSizeLiters,
     );
 
     return {
       ...c,
-      amountMl: Number(amountMl.toFixed(1)),
       priceValue: calibratedPrice,
     };
   });
@@ -1699,7 +1781,7 @@ Required JSON format:
         const visionImageBase64 = await resizeImageForVision(imageBase64);
 
         const visionResult = await ai.models.generateContent({
-          model: "gemini-3.5-flash-lite",
+          model: "gemini-3.6-flash",
           contents: [
             {
               role: "user",     
@@ -1718,8 +1800,11 @@ Required JSON format:
           ],
           config: {
             responseMimeType: "application/json",
+            thinkingConfig: { thinkingBudget: 0 },
           },
         });
+
+        console.log("✅ Gemini Vision modelVersion:", (visionResult as any).modelVersion || "gemini-3.6-flash");
 
         const visionText = visionResult.text ?? "";
         const visionRaw = JSON.parse(extractJson(visionText));
@@ -1877,10 +1962,11 @@ Important rules:
 5. DO NOT suggest hardware/accessory items.
 6. The mixture must match the target HEX/RGB as closely as possible.
 7. In standard residential paint center mixing, a light or mid-tone color requires a higher proportion of White/Base paint (typically 55% to 85%) and a smaller proportion of Tinting Colorant (15% to 45%), unless mixing a deep/dark saturated shade.
-8. Percentages must total exactly 100.
-9. amountMl values must total exactly ${targetMl} ml.
-10. Calculate amountMl = (percentage / 100) * ${targetMl} for each component.
-11. Return ONLY valid JSON. Do not include markdown.
+8. Ensure all suggested components share a compatible paint type and chemical base (e.g., do NOT mix water-based latex or acrylic paints with solvent/oil-based enamels, lacquers, or varnishes). Match the detected paint type (${vision.paintType}) when known.
+9. Percentages must total exactly 100.
+10. amountMl values must total exactly ${targetMl} ml.
+11. Calculate amountMl = (percentage / 100) * ${targetMl} for each component.
+12. Return ONLY valid JSON. Do not include markdown.
 
 Required JSON format:
 {
@@ -1914,7 +2000,7 @@ Required JSON format:
 `;
 
       const formulationResult = await ai.models.generateContent({
-        model: "gemini-3.5-flash-lite",
+        model: "gemini-3.6-flash",
         contents: [
           {
             role: "user",
@@ -1923,8 +2009,11 @@ Required JSON format:
         ],
         config: {
           responseMimeType: "application/json",
+          thinkingConfig: { thinkingBudget: 0 },
         },
       });
+
+      console.log("✅ Gemini Formulation modelVersion:", (formulationResult as any).modelVersion || "gemini-3.6-flash");
 
       const formulationText = formulationResult.text ?? "";
       const geminiData = JSON.parse(extractJson(formulationText));
@@ -1932,10 +2021,13 @@ Required JSON format:
       const rawComponents =
         geminiData.components || geminiData.paintComponents || [];
 
-      const mappedComponents: PaintComponent[] = rawComponents
+      const rawCompatibleComponents: PaintComponent[] = rawComponents
         .map((c: any) => {
           const matched = findInventoryMatch(c, filteredInventory);
-          const source = matched || c;
+          if (!matched) {
+            return null;
+          }
+          const source = matched;
 
           const stockLevel = parseStockValue(
             source.stockLevel ?? c.stockLevel ?? c.stock ?? c.Stocks,
@@ -1998,7 +2090,8 @@ Required JSON format:
           };
         })
         .filter(
-          (c: PaintComponent) =>
+          (c: PaintComponent | null): c is PaintComponent =>
+            c !== null &&
             c.product !== "—" &&
             isActiveProduct(c) &&
             !isAutomotiveProduct(c) &&
@@ -2006,15 +2099,40 @@ Required JSON format:
             isResidentialProduct(c),
         );
 
+      // Enforce paint base/type compatibility (Comment #42)
+      const detectedBase = getPaintChemistryFamily({ paintType: vision.paintType });
+      const primaryCompBase =
+        rawCompatibleComponents
+          .map((c) => getPaintChemistryFamily(c))
+          .find((fam) => fam === "water_based" || fam === "solvent_based") || "unknown";
+      const targetChemistry =
+        detectedBase === "water_based" || detectedBase === "solvent_based"
+          ? detectedBase
+          : primaryCompBase;
+
+      const mappedComponents =
+        targetChemistry === "water_based" || targetChemistry === "solvent_based"
+          ? rawCompatibleComponents.filter((c) => {
+              const fam = getPaintChemistryFamily(c);
+              return fam === targetChemistry || fam === "universal_tint" || fam === "unknown";
+            })
+          : rawCompatibleComponents;
+
       if (mappedComponents.length === 0) {
         throw new Error(
           "Gemini did not return usable residential paint products.",
         );
       }
 
-      // Apply calibrated pricing across all components
+      // Apply calibrated pricing and validate mixing ratios & quantities
       const { calibratedComponents, calibratedTotalPrice } =
         calibrateAnalysisPricing(mappedComponents, batchSizeLiters);
+
+      if (calibratedComponents.length === 0) {
+        throw new Error(
+          "Gemini returned invalid or zero/negative component proportions.",
+        );
+      }
 
       const normalized: ColorAnalysis = {
         hex:
@@ -2098,10 +2216,25 @@ Required JSON format:
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
+  const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+  const ALLOWED_IMAGE_EXT_RE = /\.(jpe?g|png|webp)$/i;
+  const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+  const MIN_IMAGE_DIMENSION_PX = 100;
+
   const processImageFile = (file: File) => {
-    if (!file.type.startsWith("image/")) {
-      setAnalyzeError("Please upload a valid image file only.");
-      showNotification("Please upload a valid image file only.", "error");
+    const isAllowedMime = ALLOWED_IMAGE_TYPES.includes(file.type.toLowerCase());
+    const isAllowedExt = ALLOWED_IMAGE_EXT_RE.test(file.name);
+    if (!isAllowedMime && !isAllowedExt) {
+      const msg = "Please upload a JPG, JPEG, PNG, or WEBP image only.";
+      setAnalyzeError(msg);
+      showNotification(msg, "error");
+      return;
+    }
+
+    if (file.size > MAX_IMAGE_FILE_BYTES) {
+      const msg = "Image file exceeds the 5 MB maximum limit. Please upload a smaller sample photo.";
+      setAnalyzeError(msg);
+      showNotification(msg, "error");
       return;
     }
 
@@ -2113,13 +2246,28 @@ Required JSON format:
     const reader = new FileReader();
     reader.onload = (ev) => {
       const base64 = ev.target?.result as string;
-      setUploadedImage(base64);
-      setUploadedFileName(file.name);
-      setUploadedFileSize(formatFileSize(file.size));
-      showNotification(
-        `📸 Image "${file.name}" uploaded successfully!`,
-        "success",
-      );
+      const img = new Image();
+      img.onload = () => {
+        if (img.width < MIN_IMAGE_DIMENSION_PX || img.height < MIN_IMAGE_DIMENSION_PX) {
+          const msg = `Image resolution is too small (${img.width}x${img.height}px). Please upload a sample at least 100x100 pixels.`;
+          setAnalyzeError(msg);
+          showNotification(msg, "error");
+          return;
+        }
+        setUploadedImage(base64);
+        setUploadedFileName(file.name);
+        setUploadedFileSize(formatFileSize(file.size));
+        showNotification(
+          `📸 Image "${file.name}" uploaded successfully!`,
+          "success",
+        );
+      };
+      img.onerror = () => {
+        const msg = "Could not read the uploaded image. Please try another JPG, PNG, or WEBP file.";
+        setAnalyzeError(msg);
+        showNotification(msg, "error");
+      };
+      img.src = base64;
     };
     reader.readAsDataURL(file);
   };
@@ -2169,42 +2317,27 @@ Required JSON format:
   const scaledComponents = useMemo(() => {
     if (!colorAnalysis) return [];
 
-    const targetMl = batchSizeLiters * 1000;
-    const components = colorAnalysis.paintComponents;
-    const totalOriginalAmount = components.reduce(
-      (sum, c) => sum + toNumber(c.amountMl, 0),
-      0,
-    );
-    const totalPercentage = components.reduce(
-      (sum, c) => sum + toNumber(c.percentage, 0),
-      0,
+    const normalized = normalizeBatchComponents(
+      colorAnalysis.paintComponents,
+      batchSizeLiters,
     );
 
-    if (totalOriginalAmount === 0 && totalPercentage === 0) {
-      return components.map((c) => ({
-        ...c,
-        scaledAmountMl: "0.0",
-        scaledPrice: 0,
-      }));
-    }
-
-    return components.map((c) => {
-      let amountMl = 0;
-      if (totalOriginalAmount > 0) {
-        amountMl = (toNumber(c.amountMl, 0) / totalOriginalAmount) * targetMl;
-      } else if (totalPercentage > 0) {
-        amountMl = (toNumber(c.percentage, 0) / totalPercentage) * targetMl;
-      }
-
+    return normalized.map((c) => {
       const calibratedPrice = calculateCalibratedComponentPrice(
         c,
-        amountMl,
+        c.amountMl,
         batchSizeLiters,
       );
+      const containerVolumeL = resolveUnitVolumeLiters(c);
+      const containerVolumeMl = Math.max(containerVolumeL * 1000, 100);
+      const containersNeeded = Math.max(1, Math.ceil(c.amountMl / containerVolumeMl));
 
       return {
         ...c,
-        scaledAmountMl: amountMl.toFixed(1),
+        scaledAmountMl: c.amountMl.toFixed(1),
+        scaledAmountL: (c.amountMl / 1000).toFixed(3),
+        containerVolumeL,
+        containersNeeded,
         scaledPrice: calibratedPrice,
       };
     });
@@ -2850,7 +2983,7 @@ Required JSON format:
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                     onChange={handleFileChange}
                     className="hidden"
                   />
@@ -2899,6 +3032,9 @@ Required JSON format:
                             </Badge>
                           ))}
                         </div>
+                        <p className="mt-3 text-xs text-gray-500 max-w-sm">
+                          Max 5 MB, min 100x100 px. Capture in even, indirect lighting focusing on one flat paint color without glare or heavy shadows.
+                        </p>
 
                         <div className="mt-6 rounded-full border border-green-100 bg-white/80 px-4 py-2 text-xs font-medium text-gray-500 shadow-sm">
                           Vision AI → Residential Filter → Calibrated Paint
@@ -3247,7 +3383,11 @@ Required JSON format:
                             </Badge>
                           </TableCell>
                           <TableCell className="font-mono text-sm font-semibold text-[#174d32]">
-                            {c.scaledAmountMl} ml
+                            <div>{c.scaledAmountMl} mL</div>
+                            <div className="text-[11px] font-normal text-gray-500 whitespace-nowrap">
+                              {c.scaledAmountL} L · {c.containersNeeded}{" "}
+                              {c.containersNeeded === 1 ? "unit" : "units"} ({c.containerVolumeL} L)
+                            </div>
                           </TableCell>
                           <TableCell className="text-sm text-gray-600">
                             <div className="inline-flex items-center rounded-lg border border-emerald-200 bg-white px-2 py-1 focus-within:border-[#174d32] focus-within:ring-2 focus-within:ring-emerald-100">

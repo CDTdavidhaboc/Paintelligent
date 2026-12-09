@@ -2594,9 +2594,15 @@
     ]
   }`;
 
-        const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash-lite" });
+        const model = genAI.getGenerativeModel({
+          model: "gemini-3.6-flash",
+          generationConfig: {
+            thinkingConfig: { thinkingBudget: 0 },
+          } as any,
+        });
         const result = await model.generateContent(prompt);
         const response = await result.response;
+        console.log("✅ Gemini Strategy modelVersion:", (response as any).modelVersion || "gemini-3.6-flash");
         const text = response.text();
 
         const cleaned = text
