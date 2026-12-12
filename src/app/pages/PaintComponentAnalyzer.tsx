@@ -1952,7 +1952,7 @@ Important rules:
 9. Percentages must total exactly 100.
 10. amountMl values must total exactly ${targetMl} ml.
 11. Calculate amountMl = (percentage / 100) * ${targetMl} for each component.
-12. For applicationGuide, include practical surface preparation (cleaning, sanding, priming as appropriate), application steps, tools, drying/recoating intervals, and product-specific safety precautions (ventilation, PPE, and flammability/solvent handling for enamel or oil-based paints). NEVER override or contradict official manufacturer label directions or safety instructions.
+12. For applicationGuide, write simple, clear counter-level residential steps aligned with Garcia Paint Center's store guidance: (1) apply a flat white or flat black primer first and allow it to dry completely before topcoating; (2) thin the customized water-based paint with a reasonable amount of clean water proportional to the purchased batch size (or use the appropriate manufacturer-recommended thinner for solvent/enamel paints); (3) apply 2 to 3 finish coats with adequate drying time between coats; and (4) include brief practical handling advice—ensure good ventilation and wear a face mask if the paint odor is strong (heavy PPE is not required for routine residential latex mixing), while keeping solvent/flammability cautions for oil-based or enamel paints. NEVER suggest incompatible materials or hazardous chemical combinations, and always remind the user that this guide is strictly supplementary to official manufacturer label directions and safety instructions.
 13. Return ONLY valid JSON. Do not include markdown.
 
 Required JSON format:
